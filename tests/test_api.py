@@ -180,6 +180,75 @@ def test_media_returns_the_downloaded_file(client, add_media, media_directory):
     assert response.headers["content-type"] == "image/jpeg"
 
 
+@pytest.mark.parametrize(
+    ("mime_type", "expected"),
+    [
+        ("image/jpeg", "image/jpeg"),
+        ("IMAGE/JPEG", "image/jpeg"),
+        ("text/plain; charset=utf-8", "text/plain"),
+        ("application/pdf", "application/pdf"),
+        ("audio/ogg", "audio/ogg"),
+    ],
+)
+def test_media_keeps_known_safe_mime_types(
+    client, add_media, media_directory, mime_type, expected
+):
+    """Знакомые пассивные форматы отдаются под своим типом - иначе просмотрщик
+    у потребителя не поймёт, что ему прислали."""
+    put_file(media_directory, "un/uniq-safe.bin", b"body")
+    media_id = add_media(local_path="un/uniq-safe.bin", mime_type=mime_type)
+
+    response = client.get(f"/media/{media_id}", headers={"X-Spool-Token": API_TOKEN})
+
+    assert response.status_code == 200
+    # Сравниваем без параметров: к text/* starlette сам дописывает charset.
+    served = response.headers["content-type"].split(";")[0].strip()
+    assert served == expected
+
+
+@pytest.mark.parametrize(
+    "mime_type",
+    [
+        "text/html",
+        "text/html; charset=utf-8",
+        "TEXT/HTML",
+        "image/svg+xml",
+        "application/xhtml+xml",
+        "application/javascript",
+    ],
+)
+def test_media_never_serves_an_executable_mime_type(client, add_media, media_directory, mime_type):
+    """mime_type пришёл от того, кто прислал документ в Telegram.
+
+    Отдав его как есть, эндпоинт исполнил бы чужой скрипт в origin API при
+    открытии ссылки в браузере. Ошибка молчаливая: ответ выглядит успешным.
+    SVG в этом списке не случайно - это XML со скриптами, а не картинка.
+    """
+    body = b"<script>alert(document.domain)</script>"
+    put_file(media_directory, "un/uniq-active.bin", body)
+    media_id = add_media(local_path="un/uniq-active.bin", mime_type=mime_type)
+
+    response = client.get(f"/media/{media_id}", headers={"X-Spool-Token": API_TOKEN})
+
+    assert response.status_code == 200
+    assert response.content == body, "отдан не тот файл"
+    assert response.headers["content-type"] == "application/octet-stream", (
+        f"{mime_type} ушёл в Content-Type как есть - браузер исполнит вложение"
+    )
+    assert response.headers["content-disposition"].startswith("attachment")
+
+
+@pytest.mark.parametrize("mime_type", ["image/jpeg", "text/html", None])
+def test_media_is_always_served_as_an_attachment(client, add_media, media_directory, mime_type):
+    """Архив отдаёт файлы для сохранения: браузер обязан скачать, а не открыть."""
+    put_file(media_directory, "un/uniq-disposition.bin", b"body")
+    media_id = add_media(local_path="un/uniq-disposition.bin", mime_type=mime_type)
+
+    response = client.get(f"/media/{media_id}", headers={"X-Spool-Token": API_TOKEN})
+
+    assert response.headers["content-disposition"] == "attachment"
+
+
 def test_media_falls_back_to_octet_stream_without_mime_type(client, add_media, media_directory):
     """У photo Telegram mime_type не присылает - эндпоинт всё равно обязан отдать файл."""
     put_file(media_directory, "un/uniq-2.jpg", b"body")

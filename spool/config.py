@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     media_max_size: int = 20 * 1024 * 1024
     media_skip_types: str = "sticker"
     media_poll_interval: float = 1.0
+    # Своя ручка, а не общая с outbox: цена ошибки разная. Недоставленное
+    # сообщение ждёт человек, недокачанный файл - только архив, так что здесь
+    # лишние повторы дешевле, чем сдаться раньше времени.
+    media_max_attempts: int = 5
     outbox_poll_interval: float = 1.0
     outbox_max_attempts: int = 5
 
