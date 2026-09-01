@@ -1,0 +1,40 @@
+# Линт и тесты на каждый push и pull request.
+# Сборкой образа занимается отдельный workflow release.yml по git-тегу.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # hatch-vcs берёт версию из git-тегов, а checkout по умолчанию
+          # клонирует один коммит без них - без полной истории установка
+          # пакета падает на определении версии.
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          # Одной версии достаточно: проект требует >=3.11, а в образе 3.12.
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      # Пакет ставится editable вместе с dev-группой: в ней pytest,
+      # pytest-asyncio и ruff.
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      # Линт до тестов: падает за секунды и не заставляет ждать прогона.
+      - name: Ruff
+        run: ruff check .
+
+      - name: Pytest
+        run: pytest

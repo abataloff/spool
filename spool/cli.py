@@ -37,6 +37,17 @@ def _setup_logging() -> None:
     )
 
 
+async def _check_schema(conn) -> None:
+    """Короткое сообщение и код 1 вместо трейсбека `no such table` без миграций."""
+    from spool.db import ensure_schema
+
+    try:
+        await ensure_schema(conn)
+    except RuntimeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+
 @app.command()
 def migrate() -> None:
     """Накатить миграции БД."""
@@ -93,6 +104,7 @@ def chats(consumer: str = "claude", unread: bool = False, limit: int = 30) -> No
 
     async def _run() -> None:
         async with connect() as conn:
+            await _check_schema(conn)
             rows = await repository.list_chats(conn, consumer, unread, limit)
         for row in rows:
             mark = f"{row['unread']:>3} новых" if row["unread"] else "  -      "
@@ -110,12 +122,14 @@ def tail(chat_id: int, limit: int = 20) -> None:
 
     async def _run() -> None:
         async with connect() as conn:
+            await _check_schema(conn)
             rows = await repository.get_messages(conn, chat_id, limit=limit)
         for row in reversed(rows):
             # SQLite отдаёт время строкой, поэтому для форматирования нужен datetime.
             sent_at = from_db_time(row["sent_at"])
             when = f"{sent_at:%d.%m %H:%M}" if sent_at else "--.-- --:--"
-            who = "→" if row["direction"] == "out" else (row["sender_username"] or row["sender_first_name"] or "?")
+            sender = row["sender_username"] or row["sender_first_name"] or "?"
+            who = "→" if row["direction"] == "out" else sender
             typer.echo(f"[{when}] {who}: {row['text'] or '<вложение>'}")
 
     asyncio.run(_run())

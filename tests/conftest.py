@@ -1,0 +1,249 @@
+"""Общие фикстуры и заглушки.
+
+Два правила на весь набор тестов:
+
+- никакой сети: Telegram подменяется на уровне интерфейса `Source`, а не
+  httpx, - подмена на границе контракта не ломается при смене HTTP-клиента;
+- никакой общей базы: у каждого теста свой файл в tmp_path.
+"""
+
+import asyncio
+import time
+from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import aiosqlite
+import pytest
+
+from spool import repository
+from spool.config import settings
+from spool.db import connect
+from spool.migrate import migrate
+from spool.models import NormalizedChat, NormalizedMessage, NormalizedPerson, NormalizedUpdate
+from spool.sources.base import Source
+
+#: Токен для API-тестов. Только латиница: заголовки HTTP кириллицу не принимают,
+#: httpx отказывается кодировать её ещё до отправки запроса.
+API_TOKEN = "test-token-latin-only"
+
+BASE_TIME = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def database_file(tmp_path, monkeypatch) -> Iterator[str]:
+    """Переводит весь код на временную базу.
+
+    Одной переменной окружения тут мало: `spool.config.settings` - это
+    экземпляр, созданный при импорте модуля, и он уже прочитал окружение.
+    Все обращения к пути идут через `spool.db.db_path()`, а тот читает
+    `settings.database_path` в момент вызова, - поэтому подменяем атрибут
+    самого экземпляра, и этого достаточно для любого места в коде.
+    """
+    path = tmp_path / "spool.db"
+    monkeypatch.setattr(settings, "database_path", str(path))
+    yield str(path)
+
+
+@pytest.fixture
+def migrated(database_file: str) -> str:
+    """База с накаченной схемой. Синхронная - нужна и sync-тестам API."""
+    asyncio.run(migrate())
+    return database_file
+
+
+@pytest.fixture
+async def conn(migrated: str) -> Any:
+    async with connect() as connection:
+        yield connection
+
+
+# --- Фабрики нормализованных объектов -------------------------------------
+
+
+def make_message(
+    external_message_id: int = 1,
+    *,
+    external_chat_id: str = "100",
+    chat_type: str = "private",
+    chat_title: str | None = "Тестовый чат",
+    text: str | None = "привет",
+    direction: str = "in",
+    sent_at: datetime | None = None,
+    edited_at: datetime | None = None,
+    with_sender: bool = True,
+    reply_to_external_id: int | None = None,
+    entities: list[dict[str, Any]] | None = None,
+    media: dict[str, Any] | None = None,
+) -> NormalizedMessage:
+    return NormalizedMessage(
+        chat=NormalizedChat(
+            external_chat_id=external_chat_id, type=chat_type, title=chat_title
+        ),
+        external_message_id=external_message_id,
+        direction=direction,
+        sent_at=sent_at or BASE_TIME + timedelta(seconds=external_message_id),
+        sender=(
+            NormalizedPerson(external_user_id="777", username="user", first_name="Иван")
+            if with_sender
+            else None
+        ),
+        text=text,
+        reply_to_external_id=reply_to_external_id,
+        entities=entities,
+        media=media,
+        edited_at=edited_at,
+    )
+
+
+def make_update(
+    external_update_id: int = 1, messages: list[NormalizedMessage] | None = None
+) -> NormalizedUpdate:
+    messages = [make_message(external_update_id)] if messages is None else messages
+    return NormalizedUpdate(
+        external_update_id=external_update_id,
+        payload={"update_id": external_update_id},
+        messages=messages,
+    )
+
+
+# --- Заглушка источника ---------------------------------------------------
+
+
+class FakeSource(Source):
+    """Источник без сети: апдейты и результаты отправки заданы списками.
+
+    Поведение поллинга повторяет Bot API в главном: отдаются только апдейты
+    начиная с offset из курсора, а неподтверждённые приходят снова.
+    """
+
+    name = "telegram_bot"
+
+    def __init__(
+        self,
+        label: str = "bot",
+        updates: list[NormalizedUpdate] | None = None,
+        *,
+        poll_error: BaseException | None = None,
+        poll_error_after: int = 0,
+        send_effects: list[BaseException] | None = None,
+    ) -> None:
+        self.label = label
+        self._updates = list(updates or [])
+        self._poll_error = poll_error
+        self._poll_error_after = poll_error_after
+        # Очередь исходов send_message: исключение - сбой отправки, всё
+        # остальное (в том числе пустая очередь) - успех.
+        self._send_effects = list(send_effects or [])
+        self.sent: list[dict[str, Any]] = []
+        self.polled_from: list[dict[str, Any]] = []
+        self.closed = False
+        self._next_external_message_id = 9000
+
+    async def identify(self) -> dict[str, Any]:
+        return {"external_id": "42", "username": "test_bot"}
+
+    async def poll(self, cursor_state: dict[str, Any]):
+        self.polled_from.append(dict(cursor_state))
+        offset = cursor_state.get("offset", 0)
+        delivered = 0
+        for update in self._updates:
+            if update.external_update_id < offset:
+                continue
+            if self._poll_error is not None and delivered == self._poll_error_after:
+                raise self._poll_error
+            yield update
+            delivered += 1
+        if self._poll_error is not None and delivered == self._poll_error_after:
+            raise self._poll_error
+
+    def advance_cursor(
+        self, cursor_state: dict[str, Any], update: NormalizedUpdate
+    ) -> dict[str, Any]:
+        return {**cursor_state, "offset": update.external_update_id + 1}
+
+    async def send_message(
+        self,
+        external_chat_id: str,
+        text: str,
+        reply_to_external_id: int | None = None,
+        parse_mode: str | None = None,
+    ) -> NormalizedMessage:
+        self.sent.append(
+            {
+                "external_chat_id": external_chat_id,
+                "text": text,
+                "reply_to_external_id": reply_to_external_id,
+                "parse_mode": parse_mode,
+            }
+        )
+        if self._send_effects:
+            effect = self._send_effects.pop(0)
+            if isinstance(effect, BaseException):
+                raise effect
+        self._next_external_message_id += 1
+        return make_message(
+            self._next_external_message_id,
+            external_chat_id=external_chat_id,
+            chat_title=None,
+            text=text,
+            direction="out",
+            with_sender=False,
+            reply_to_external_id=reply_to_external_id,
+        )
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+# --- Наполнение базы ------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Seeded:
+    account_id: int
+    chat_id: int
+    external_chat_id: str
+
+
+async def seed_chat(
+    conn: aiosqlite.Connection,
+    label: str = "bot",
+    external_chat_id: str = "100",
+    title: str = "Тестовый чат",
+) -> Seeded:
+    """Аккаунт и чат без сообщений - минимум, на котором работает очередь."""
+    account = await repository.upsert_account(conn, "telegram_bot", label)
+    async with conn.execute(
+        """
+        INSERT INTO chats (account_id, source, external_chat_id, type, title)
+        VALUES (?, 'telegram_bot', ?, 'private', ?)
+        RETURNING id
+        """,
+        (account["id"], external_chat_id, title),
+    ) as cursor:
+        row = await cursor.fetchone()
+    return Seeded(account["id"], row["id"], external_chat_id)
+
+
+async def scalar(conn: aiosqlite.Connection, sql: str, params: Any = ()) -> Any:
+    async with conn.execute(sql, params) as cursor:
+        row = await cursor.fetchone()
+    return row[0] if row else None
+
+
+async def wait_until(
+    predicate: Callable[[], Awaitable[bool]], timeout: float = 3.0, interval: float = 0.01
+) -> bool:
+    """Ждёт условия, опрашивая его часто и недолго.
+
+    Нужен там, где проверяется фоновый цикл: фиксированная пауза сделала бы
+    тест либо медленным, либо плавающим.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if await predicate():
+            return True
+        await asyncio.sleep(interval)
+    return False

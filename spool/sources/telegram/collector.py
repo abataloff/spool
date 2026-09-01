@@ -61,9 +61,16 @@ class TelegramBotSource(Source):
         return {**cursor_state, "offset": update.external_update_id + 1}
 
     async def send_message(
-        self, external_chat_id: str, text: str, reply_to_external_id: int | None = None
+        self,
+        external_chat_id: str,
+        text: str,
+        reply_to_external_id: int | None = None,
+        parse_mode: str | None = None,
     ) -> NormalizedMessage:
         result = await self._client.send_message(
-            external_chat_id, text, reply_to_message_id=reply_to_external_id
+            external_chat_id,
+            text,
+            reply_to_message_id=reply_to_external_id,
+            parse_mode=parse_mode,
         )
         return normalize_message(result, direction="out")
