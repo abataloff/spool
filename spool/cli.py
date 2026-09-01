@@ -1,0 +1,103 @@
+import asyncio
+import logging
+
+import typer
+
+from spool.config import settings
+
+app = typer.Typer(help="spool - архив Telegram-переписки с доступом через MCP и REST")
+
+
+def _setup_logging() -> None:
+    logging.basicConfig(
+        level=settings.log_level,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    )
+
+
+@app.command()
+def migrate() -> None:
+    """Накатить миграции БД."""
+    from spool.migrate import migrate as run_migrate
+
+    _setup_logging()
+    asyncio.run(run_migrate())
+
+
+@app.command()
+def collect() -> None:
+    """Запустить коллектор: слушает апдейты и пишет их в БД."""
+    from spool.collector import run_all
+
+    _setup_logging()
+    asyncio.run(run_all())
+
+
+@app.command()
+def outbox() -> None:
+    """Запустить воркер отправки исходящих."""
+    from spool.outbox.worker import run
+
+    _setup_logging()
+    asyncio.run(run())
+
+
+@app.command()
+def api() -> None:
+    """Запустить REST API."""
+    import uvicorn
+
+    uvicorn.run(
+        "spool.api.app:app",
+        host=settings.api_host,
+        port=settings.api_port,
+        log_level=settings.log_level.lower(),
+    )
+
+
+@app.command()
+def mcp() -> None:
+    """Запустить MCP-сервер (stdio) - его подключает Claude Code."""
+    from spool.mcp.server import main
+
+    main()
+
+
+@app.command()
+def chats(consumer: str = "claude", unread: bool = False, limit: int = 30) -> None:
+    """Показать чаты и число непрочитанного."""
+    from spool import repository
+    from spool.db import connect
+
+    async def _run() -> None:
+        async with connect() as conn:
+            rows = await repository.list_chats(conn, consumer, unread, limit)
+        for row in rows:
+            mark = f"{row['unread']:>3} новых" if row["unread"] else "  -      "
+            title = row["title"] or row["external_chat_id"]
+            typer.echo(f"#{row['id']:<5} {mark}  [{row['account']}] {title}")
+
+    asyncio.run(_run())
+
+
+@app.command()
+def tail(chat_id: int, limit: int = 20) -> None:
+    """Показать последние сообщения чата."""
+    from spool import repository
+    from spool.db import connect, from_db_time
+
+    async def _run() -> None:
+        async with connect() as conn:
+            rows = await repository.get_messages(conn, chat_id, limit=limit)
+        for row in reversed(rows):
+            # SQLite отдаёт время строкой, поэтому для форматирования нужен datetime.
+            sent_at = from_db_time(row["sent_at"])
+            when = f"{sent_at:%d.%m %H:%M}" if sent_at else "--.-- --:--"
+            who = "→" if row["direction"] == "out" else (row["sender_username"] or row["sender_first_name"] or "?")
+            typer.echo(f"[{when}] {who}: {row['text'] or '<вложение>'}")
+
+    asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    app()

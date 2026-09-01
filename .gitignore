@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Секреты и данные
+.env
+data/
+
+# База SQLite вместе с WAL-файлами
+*.db
+*.db-wal
+*.db-shm
+*.session
+*.session-journal
+
+# Прочее
+.DS_Store
+.pytest_cache/
+.ruff_cache/

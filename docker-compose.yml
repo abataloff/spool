@@ -1,0 +1,37 @@
+# Все три сервиса работают с одним файлом SQLite в ./data. Одновременный доступ
+# безопасен благодаря WAL и busy_timeout, но только пока все процессы на одной
+# машине: SQLite не работает по сети, сетевые ФС для файла базы не годятся.
+services:
+  # Единственный процесс, опрашивающий Telegram. Масштабировать нельзя:
+  # параллельный getUpdates по тому же токену даёт 409 и теряет апдейты.
+  collector:
+    build: .
+    command: collect
+    env_file: .env
+    environment:
+      SPOOL_DATABASE_PATH: /app/data/spool.db
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+
+  outbox:
+    build: .
+    command: outbox
+    env_file: .env
+    environment:
+      SPOOL_DATABASE_PATH: /app/data/spool.db
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+
+  api:
+    build: .
+    command: api
+    env_file: .env
+    environment:
+      SPOOL_DATABASE_PATH: /app/data/spool.db
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "8080:8080"
+    restart: unless-stopped

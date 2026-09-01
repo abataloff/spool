@@ -1,0 +1,28 @@
+[project]
+name = "spool"
+version = "0.1.0"
+description = "Коллектор Telegram-апдейтов с хранением в БД и доступом через MCP/REST"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27",
+    "aiosqlite>=0.20",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "typer>=0.12",
+    "mcp>=2.1",
+]
+
+[project.scripts]
+spool = "spool.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["spool"]
+
+[tool.ruff]
+line-length = 100
