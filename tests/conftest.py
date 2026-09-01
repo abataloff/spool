@@ -12,6 +12,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import aiosqlite
@@ -44,6 +45,19 @@ def database_file(tmp_path, monkeypatch) -> Iterator[str]:
     path = tmp_path / "spool.db"
     monkeypatch.setattr(settings, "database_path", str(path))
     yield str(path)
+
+
+@pytest.fixture(autouse=True)
+def media_directory(tmp_path, monkeypatch) -> Iterator[Path]:
+    """Уводит каталог вложений во временный - по той же причине, что и базу.
+
+    Autouse не для удобства: без подмены любой тест, дошедший до выкачки,
+    писал бы файлы в боевой ./data/media, а проверки на выход за каталог
+    медиа сравнивались бы с каталогом разработчика.
+    """
+    path = tmp_path / "media"
+    monkeypatch.setattr(settings, "media_dir", str(path))
+    yield path
 
 
 @pytest.fixture
@@ -106,6 +120,32 @@ def make_update(
         payload={"update_id": external_update_id},
         messages=messages,
     )
+
+
+def make_media(
+    file_unique_id: str | None = "uniq-1",
+    *,
+    media_type: str = "photo",
+    file_id: str = "file-id-1",
+    file_size: int | None = 1024,
+    mime_type: str | None = None,
+    payload: Any = None,
+) -> dict[str, Any]:
+    """Описание вложения в том виде, в каком его отдаёт normalize._media.
+
+    file_unique_id=None - вложение без файла (location, contact): описание в
+    архив попадает, а скачивать нечего.
+    """
+    return {
+        "type": media_type,
+        "payload": payload if payload is not None else {"file_id": file_id},
+        "caption": None,
+        "has_file": file_unique_id is not None,
+        "file_id": file_id if file_unique_id is not None else None,
+        "file_unique_id": file_unique_id,
+        "file_size": file_size,
+        "mime_type": mime_type,
+    }
 
 
 # --- Заглушка источника ---------------------------------------------------
@@ -195,6 +235,43 @@ class FakeSource(Source):
 
     async def close(self) -> None:
         self.closed = True
+
+
+class DownloadingSource(FakeSource):
+    """FakeSource, который умеет «скачивать»: пишет заданные байты в destination.
+
+    Подмена сделана на границе `Source.download_file`, а не на уровне httpx:
+    воркер медиа общается с источником только через этот метод, так что тесты
+    очереди проверяют её собственную логику и не зависят от HTTP. Настоящая
+    закачка по сети проверяется отдельно, в тестах клиента.
+    """
+
+    def __init__(
+        self,
+        label: str = "bot",
+        *,
+        content: bytes = "содержимое файла".encode(),
+        download_effects: list[BaseException] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(label=label, **kwargs)
+        self.content = content
+        # Очередь исходов download_file: исключение - сбой закачки, пустая
+        # очередь - успех. Тот же приём, что и у send_effects.
+        self._download_effects = list(download_effects or [])
+        self.downloaded: list[tuple[str, Path, int | None]] = []
+
+    async def download_file(
+        self, file_id: str, destination: Path, max_size: int | None = None
+    ) -> int:
+        self.downloaded.append((file_id, Path(destination), max_size))
+        if self._download_effects:
+            effect = self._download_effects.pop(0)
+            if isinstance(effect, BaseException):
+                raise effect
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(self.content)
+        return len(self.content)
 
 
 # --- Наполнение базы ------------------------------------------------------

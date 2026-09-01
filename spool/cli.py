@@ -76,6 +76,15 @@ def outbox() -> None:
 
 
 @app.command()
+def media() -> None:
+    """Запустить воркер выкачки вложений."""
+    from spool.media.worker import run
+
+    _setup_logging()
+    asyncio.run(run())
+
+
+@app.command()
 def api() -> None:
     """Запустить REST API."""
     import uvicorn
