@@ -289,16 +289,21 @@ async def seed_chat(
     label: str = "bot",
     external_chat_id: str = "100",
     title: str = "Тестовый чат",
+    chat_type: str = "private",
 ) -> Seeded:
-    """Аккаунт и чат без сообщений - минимум, на котором работает очередь."""
+    """Аккаунт и чат без сообщений - минимум, на котором работает очередь.
+
+    Тип чата вынесен в параметр: оконный лимит 20/минуту применяется только к
+    группам, поэтому тесты про троттлинг обязаны заводить именно группу.
+    """
     account = await repository.upsert_account(conn, "telegram_bot", label)
     async with conn.execute(
         """
         INSERT INTO chats (account_id, source, external_chat_id, type, title)
-        VALUES (?, 'telegram_bot', ?, 'private', ?)
+        VALUES (?, 'telegram_bot', ?, ?, ?)
         RETURNING id
         """,
-        (account["id"], external_chat_id, title),
+        (account["id"], external_chat_id, chat_type, title),
     ) as cursor:
         row = await cursor.fetchone()
     return Seeded(account["id"], row["id"], external_chat_id)

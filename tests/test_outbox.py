@@ -170,7 +170,7 @@ async def test_per_chat_limit_defers_the_rest_without_burning_attempts(conn):
     Иначе многословный чат сам загонял бы свои сообщения в failed, ни разу
     не дойдя до Telegram.
     """
-    seeded = await seed_chat(conn)
+    seeded = await seed_chat(conn, chat_type="group")
     ids = await enqueue(conn, seeded.chat_id, count=5)
     source = FakeSource(label="bot")
     limiter = worker.ChatRateLimiter(limit=2, window=60.0)
@@ -192,8 +192,8 @@ async def test_per_chat_limit_defers_the_rest_without_burning_attempts(conn):
 
 
 async def test_per_chat_limit_does_not_block_other_chats(conn):
-    seeded = await seed_chat(conn, external_chat_id="100")
-    other = await seed_chat(conn, external_chat_id="200")
+    seeded = await seed_chat(conn, external_chat_id="100", chat_type="group")
+    other = await seed_chat(conn, external_chat_id="200", chat_type="group")
     await enqueue(conn, seeded.chat_id, count=2, prefix="a")
     await enqueue(conn, other.chat_id, count=1, prefix="b")
     limiter = worker.ChatRateLimiter(limit=1, window=60.0)
@@ -326,3 +326,33 @@ def test_rate_limiter_sweep_drops_idle_chats():
     limiter.record(1, now=0.0)
     limiter.sweep(now=120.0)
     assert limiter._sent == {}
+
+
+async def test_private_chat_is_not_throttled_by_the_group_window(conn):
+    """Окно 20/минуту - лимит Telegram на группы, в личке потолок выше.
+
+    Основной сценарий сервиса - ассистент в личной переписке, и общее окно
+    откладывало бы там 21-е сообщение подряд почти на минуту, не нарушая при
+    этом ни одного лимита.
+    """
+    seeded = await seed_chat(conn, chat_type="private")
+    await enqueue(conn, seeded.chat_id, count=5)
+    source = FakeSource(label="bot")
+    limiter = worker.ChatRateLimiter(limit=2, window=60.0)
+
+    sent = await worker.process_once(conn, {"bot": source}, limiter)
+
+    assert sent == 5, "личка придержана оконным лимитом, хотя он только для групп"
+    assert await scalar(conn, "SELECT COUNT(*) FROM outbox WHERE status = 'pending'") == 0
+
+
+async def test_unknown_chat_type_is_throttled(conn):
+    """Незнакомый тип чата придерживаем: лишняя задержка дешевле серии 429."""
+    seeded = await seed_chat(conn, chat_type="supergroup")
+    await enqueue(conn, seeded.chat_id, count=5)
+    source = FakeSource(label="bot")
+    limiter = worker.ChatRateLimiter(limit=2, window=60.0)
+
+    sent = await worker.process_once(conn, {"bot": source}, limiter)
+
+    assert sent == 2, "супергруппа не ограничена оконным лимитом"

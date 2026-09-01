@@ -3,7 +3,10 @@
 name: ci
 
 on:
+  # Только main: ветки этого репозитория и так проверяются через pull_request,
+  # а без фильтра каждый PR давал бы по два одинаковых прогона.
   push:
+    branches: [main]
   pull_request:
 
 jobs:
