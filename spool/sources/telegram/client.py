@@ -79,7 +79,6 @@ class TelegramClient:
         attempt = 0
         while True:
             attempt += 1
-            last_error: TelegramError | Exception | None = None
             try:
                 response = await self._client.post(f"/{method}", json=payload)
             except httpx.TimeoutException:
@@ -102,7 +101,6 @@ class TelegramClient:
             description = data.get("description", "")
             retry_after = (data.get("parameters") or {}).get("retry_after")
 
-            last_error = TelegramError(code, description, retry_after)
             retryable = (code == 429 and retry_after) or code >= 500
             if retryable and (max_attempts is None or attempt < max_attempts):
                 delay = retry_after if code == 429 and retry_after else 5
@@ -110,7 +108,7 @@ class TelegramClient:
                 await asyncio.sleep(delay)
                 continue
 
-            raise last_error
+            raise TelegramError(code, description, retry_after)
 
     async def get_me(self) -> dict[str, Any]:
         return await self.call("getMe")

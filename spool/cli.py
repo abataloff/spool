@@ -84,6 +84,32 @@ def media() -> None:
     asyncio.run(run())
 
 
+@app.command("media-backfill")
+def media_backfill() -> None:
+    """Завести записи в очереди для вложений, которые в неё не попали.
+
+    Нужна после SPOOL_MEDIA_ENABLED=false: пока выкачка выключена, записи не
+    заводятся вовсе, а сам коллектор к старым сообщениям не возвращается.
+    Запуск повторно безопасен - уже заведённые записи команда не трогает.
+    """
+    from spool.db import connect
+    from spool.media.backfill import MediaDisabledError, backfill
+
+    _setup_logging()
+
+    async def _run() -> None:
+        async with connect() as conn:
+            await _check_schema(conn)
+            try:
+                enqueued, scanned = await backfill(conn)
+            except MediaDisabledError as exc:
+                typer.echo(str(exc), err=True)
+                raise typer.Exit(code=1) from exc
+        typer.echo(f"Просмотрено сообщений: {scanned}, заведено записей: {enqueued}")
+
+    asyncio.run(_run())
+
+
 @app.command()
 def api() -> None:
     """Запустить REST API."""

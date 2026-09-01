@@ -19,11 +19,22 @@ PARSE_MODES = ("MarkdownV2", "HTML", "Markdown")
 #: сервис пока не отправляет.
 TELEGRAM_TEXT_LIMIT = 4096
 
-#: Сколько раз пытаться скачать файл, прежде чем увести его в failed. Отдельной
-#: настройки в конфиге нет, а outbox_max_attempts - про другую очередь с другой
-#: ценой ошибки: недоставленное сообщение видит человек, недокачанный файл -
-#: только архив, и лишние ретраи тут никому не мешают.
-MEDIA_MAX_ATTEMPTS = 5
+#: Условие, при котором встреча вложения возвращает запись в очередь. Одно
+#: место на все четыре поля апсерта: разъехавшиеся копии дали бы запись,
+#: которая наполовину воскресла - pending со счётчиком исчерпанных попыток.
+#:
+#: Воскрешаем только failed и только со сменившимся file_id: это и есть тот
+#: случай, ради которого всё писалось - файл протух, но ту же картинку
+#: прислали заново, и свежим file_id её ещё можно забрать. Тот же file_id
+#: означает ту же неудачу: возврат в очередь по каждой пересылке превратился
+#: бы в бесконечный круг перезакачек. Условие на excluded.status отсекает
+#: вложения, которые по текущим настройкам качать не надо (skipped): иначе
+#: файл больше предела уходил бы в очередь ради гарантированной ошибки.
+_MEDIA_REVIVE_CONDITION = (
+    "media_files.status = 'failed'"
+    " AND excluded.status = 'pending'"
+    " AND excluded.file_id <> media_files.file_id"
+)
 
 
 class OutboxValidationError(ValueError):
@@ -180,10 +191,16 @@ def _media_queue_row(media: dict[str, Any]) -> tuple[str, str | None] | None:
     return "pending", None
 
 
-async def _enqueue_media(
+async def enqueue_media(
     conn: aiosqlite.Connection, source: str, message_id: int, media: dict[str, Any]
 ) -> int | None:
-    """Заводит (или находит) запись файла и привязывает её к сообщению."""
+    """Заводит (или находит) запись файла и привязывает её к сообщению.
+
+    Единственная точка постановки вложения в очередь: ею пользуются и приём
+    сообщений, и наверстывание (spool media-backfill). Решение «заводить и с
+    каким статусом» целиком лежит в _media_queue_row, так что вторая копия
+    правила ниоткуда не возникает.
+    """
     decision = _media_queue_row(media)
     if decision is None:
         return None
@@ -191,31 +208,45 @@ async def _enqueue_media(
 
     # Дедуп по file_unique_id: он стабилен для файла, тогда как file_id
     # различается между ботами и протухает со временем. При повторной встрече
-    # обновляем file_id на свежий - старым скачать уже может не получиться, -
-    # но статус не трогаем: скачанный файл повторно качать не надо, а
-    # skipped не должен возвращаться в очередь от каждой пересылки.
+    # обновляем file_id на свежий - старым скачать уже может не получиться.
+    # Статус при этом обычно не трогаем: скачанный файл повторно качать не
+    # надо, а skipped не должен оживать от каждой пересылки. Исключение -
+    # _MEDIA_REVIVE_CONDITION: запись, которую похоронил протухший file_id,
+    # заслуживает новой попытки, раз file_id пришёл другой. Счётчик попыток и
+    # ошибку при этом обнуляем: пауза и last_error относились к мёртвому
+    # file_id, а с этим файл ещё не пробовали качать ни разу.
     async with conn.execute(
-        """
+        f"""
         INSERT INTO media_files (
             source, file_unique_id, file_id, type, mime_type, file_size, status, last_error
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (:source, :file_unique_id, :file_id, :type, :mime_type, :file_size,
+                :status, :last_error)
         ON CONFLICT (source, file_unique_id) DO UPDATE
             SET file_id = excluded.file_id,
                 mime_type = COALESCE(excluded.mime_type, media_files.mime_type),
-                file_size = COALESCE(media_files.file_size, excluded.file_size)
+                file_size = COALESCE(media_files.file_size, excluded.file_size),
+                status = CASE WHEN {_MEDIA_REVIVE_CONDITION}
+                              THEN 'pending' ELSE media_files.status END,
+                attempts = CASE WHEN {_MEDIA_REVIVE_CONDITION}
+                                THEN 0 ELSE media_files.attempts END,
+                next_attempt_at = CASE WHEN {_MEDIA_REVIVE_CONDITION}
+                                       THEN :now ELSE media_files.next_attempt_at END,
+                last_error = CASE WHEN {_MEDIA_REVIVE_CONDITION}
+                                  THEN NULL ELSE media_files.last_error END
         RETURNING id
         """,
-        (
-            source,
-            media["file_unique_id"],
-            media.get("file_id", ""),
-            media.get("type") or "unknown",
-            media.get("mime_type"),
-            media.get("file_size"),
-            status,
-            last_error,
-        ),
+        {
+            "source": source,
+            "file_unique_id": media["file_unique_id"],
+            "file_id": media.get("file_id", ""),
+            "type": media.get("type") or "unknown",
+            "mime_type": media.get("mime_type"),
+            "file_size": media.get("file_size"),
+            "status": status,
+            "last_error": last_error,
+            "now": now_db_time(),
+        },
     ) as cursor:
         row = await cursor.fetchone()
 
@@ -224,6 +255,38 @@ async def _enqueue_media(
         "UPDATE messages SET media_file_id = ? WHERE id = ?", (media_file_id, message_id)
     )
     return media_file_id
+
+
+async def messages_missing_media_file(
+    conn: aiosqlite.Connection, after_id: int, limit: int
+) -> list[dict[str, Any]]:
+    """Пачка сообщений с описанием вложения, но без ссылки на media_files.
+
+    Так выглядит всё, что накопилось при SPOOL_MEDIA_ENABLED=false: описание в
+    messages.media есть, а записи в очереди нет. Отсюда же берутся сообщения
+    старше самой подсистемы медиа.
+
+    Постранично по возрастанию id, а не одним запросом: архив может быть
+    большим, и тянуть его целиком в память незачем. Курсором служит сам id -
+    он же первичный ключ, так что пачка берётся по индексу, а не сканом с
+    OFFSET, который на дальних страницах перечитывает всё начало таблицы.
+
+    source читается из chats: у messages своей колонки нет, а file_id
+    действителен только внутри своего источника.
+    """
+    async with conn.execute(
+        """
+        SELECT m.id, m.media, c.source
+        FROM messages m
+        JOIN chats c ON c.id = m.chat_id
+        WHERE m.media IS NOT NULL AND m.media_file_id IS NULL AND m.id > :after_id
+        ORDER BY m.id
+        LIMIT :limit
+        """,
+        {"after_id": after_id, "limit": limit},
+    ) as cursor:
+        rows = await cursor.fetchall()
+    return [row_to_dict(row, ("media",)) for row in rows]
 
 
 async def store_message(
@@ -285,7 +348,7 @@ async def store_message(
     # Вложение ставим в очередь после сообщения: связь идёт от messages к
     # media_files, и без id сообщения привязать файл не к чему.
     if message_id is not None and msg.media:
-        await _enqueue_media(conn, source, message_id, msg.media)
+        await enqueue_media(conn, source, message_id, msg.media)
 
     await conn.execute(
         """
@@ -547,9 +610,11 @@ async def claim_media_batch(conn: aiosqlite.Connection, limit: int) -> list[dict
     аренды - по нему requeue_stale_media находит протухшие тем же индексом,
     что и обычная очередь.
 
-    Транзакцию тут не открываем (как и остальные функции этого модуля): UPDATE
-    сам по себе атомарен, а дочитывание аккаунта - чтение уже арендованных
-    строк, на которые никто больше не претендует.
+    Транзакцию открывает вызывающий (см. worker._claim_batch), и это не
+    формальность: аренда и дочитывание аккаунта обязаны попасть в одну. Между
+    UPDATE и SELECT коллектор успевает записать сообщение с тем же файлом от
+    другого бота - тогда file_id у нас на руках от одного бота, а метка
+    вернётся от другого, и Telegram ответит «file not found».
     """
     now = now_db_time()
     async with conn.execute(
@@ -619,9 +684,12 @@ async def mark_media_failed(
 
     По образцу outbox: временную ошибку возвращаем в pending с экспоненциальной
     паузой, постоянную (файла нет, бот не тот) и исчерпанные попытки - в failed.
+    Предел попыток задаётся SPOOL_MEDIA_MAX_ATTEMPTS. failed тут не приговор:
+    когда то же вложение придёт снова со свежим file_id, enqueue_media вернёт
+    запись в очередь.
     """
     attempts += 1
-    if retry and attempts < MEDIA_MAX_ATTEMPTS:
+    if retry and attempts < settings.media_max_attempts:
         # Экспоненциальная пауза: 2, 4, 8, ... секунды.
         next_attempt_at = to_db_time(datetime.now(UTC) + timedelta(seconds=2**attempts))
         await conn.execute(
@@ -648,7 +716,7 @@ async def requeue_stale_media(conn: aiosqlite.Connection, lease: timedelta) -> t
     что протухшие ищутся тем же индексом.
 
     Возврат считается попыткой: файл, роняющий воркер на скачивании, иначе
-    крутился бы вечно мимо MEDIA_MAX_ATTEMPTS - аренда протухала бы снова и
+    крутился бы вечно мимо media_max_attempts - аренда протухала бы снова и
     снова, а attempts оставался нулём.
     """
     deadline = to_db_time(datetime.now(UTC) - lease)
@@ -663,7 +731,7 @@ async def requeue_stale_media(conn: aiosqlite.Connection, lease: timedelta) -> t
         WHERE status = 'downloading' AND next_attempt_at <= :deadline
         RETURNING status
         """,
-        {"max": MEDIA_MAX_ATTEMPTS, "deadline": deadline},
+        {"max": settings.media_max_attempts, "deadline": deadline},
     ) as cursor:
         statuses = [row["status"] for row in await cursor.fetchall()]
     failed = sum(1 for status in statuses if status == "failed")

@@ -22,6 +22,43 @@ logger = logging.getLogger(__name__)
 # принять лишнюю форму безопасно, а отвергнуть - ложное срабатывание.
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
+# Типы, которые разрешено повторить в Content-Type как есть. Принцип белого
+# списка, а не чёрного: mime_type записи пришёл вместе с файлом от постороннего
+# человека, проверить его нечем, а перечислить все опасные типы невозможно -
+# поэтому знакомые пассивные форматы (картинка, звук, видео, pdf, простой
+# текст) отдаём под своим типом, а всё незнакомое - потоком байт.
+# Сюда сознательно не входят text/html и image/svg+xml: браузер исполняет их
+# скрипты в origin API. SVG выглядит обычной картинкой, но это XML со
+# скриптами внутри, и его любят использовать ровно для такой подмены - не
+# добавляйте его к остальным image/*.
+SAFE_MEDIA_TYPES = frozenset(
+    {
+        "image/jpeg",
+        "image/png",
+        "image/gif",
+        "image/webp",
+        "video/mp4",
+        "video/webm",
+        "video/quicktime",
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/ogg",
+        "audio/wav",
+        "application/pdf",
+        "text/plain",
+    }
+)
+
+
+def safe_media_type(mime_type: str | None) -> str:
+    """Сводит mime_type записи к безопасному значению для Content-Type.
+
+    Параметры (`; charset=...`) и регистр отбрасываем до сравнения: без этого
+    `TEXT/HTML` или `text/html; charset=utf-8` прошли бы мимо белого списка.
+    """
+    mime = (mime_type or "").split(";")[0].strip().lower()
+    return mime if mime in SAFE_MEDIA_TYPES else "application/octet-stream"
+
 
 async def require_token(x_spool_token: str | None = Header(default=None)) -> None:
     if settings.api_token and x_spool_token != settings.api_token:
@@ -192,7 +229,18 @@ async def media(media_id: int) -> FileResponse:
             detail=f"Файл записи {media_id} отсутствует на диске "
             "(скачан, но удалён или каталог медиа не тот)",
         )
-    return FileResponse(file_path, media_type=mime_type or "application/octet-stream")
+    # attachment на всё: архив отдаёт файлы для сохранения, а не для просмотра
+    # в браузере, и на открытой странице чужое вложение уже ничего не значит.
+    # Имя файла не подставляем сознательно: настоящего имени в media_files нет
+    # (в БД лежит только служебное <file_unique_id>.<ext>), так что подставить
+    # можно лишь бессмысленную для человека строку - а цена ошибки в её
+    # экранировании (кавычки, перевод строки, не-ASCII с filename*) выше, чем
+    # польза. Появится настоящее имя в записи - можно вернуться к вопросу.
+    return FileResponse(
+        file_path,
+        media_type=safe_media_type(mime_type),
+        headers={"Content-Disposition": "attachment"},
+    )
 
 
 @protected.post("/cursors")
