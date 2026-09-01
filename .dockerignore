@@ -1,5 +1,6 @@
 # Не тащим в контекст сборки лишнее.
-# ВАЖНО: README.md, pyproject.toml, migrations/ и spool/ нужны для сборки - их не исключать.
+# ВАЖНО: README.md, pyproject.toml и spool/ нужны для сборки - их не исключать.
+# Миграции лежат внутри spool/migrations и попадают в образ вместе с пакетом.
 .git
 .github
 .venv

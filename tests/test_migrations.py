@@ -1,6 +1,8 @@
 """Миграции: накат на непустую базу и повторный прогон."""
 
 import shutil
+from importlib import resources
+from pathlib import Path
 
 import aiosqlite
 import pytest
@@ -175,3 +177,38 @@ async def test_media_files_are_unique_per_source_and_file(migrated):
                 "INSERT INTO media_files (source, file_unique_id, file_id, type)"
                 " VALUES ('telegram_bot', 'uniq-1', 'f-2', 'photo')"
             )
+
+
+async def test_migrations_ship_inside_package():
+    """Файлы миграций лежат в самом пакете, а не рядом с ним в дереве репозитория.
+
+    Каталог за пределами пакета не попадает ни в wheel, ни в образ: путь
+    сходился бы только при editable-установке, которой и пользуются тесты.
+    Поэтому проверяем не «файлы существуют», а «файлы находятся внутри spool/»
+    и адресуются через importlib.resources - ровно так их будет искать
+    установленный пакет.
+    """
+    package_root = Path(str(resources.files("spool")))
+    assert migrate_module.MIGRATIONS_DIR.parent == package_root, (
+        "каталог миграций вне пакета: в собранной установке его не будет"
+    )
+    assert migration_files(), "в каталоге миграций нет ни одного .sql"
+
+
+async def test_migrate_refuses_empty_migrations_dir(database_file, tmp_path, monkeypatch):
+    """Пустой каталог - поломка упаковки, о ней надо кричать, а не рапортовать успех."""
+    empty = tmp_path / "no_migrations"
+    empty.mkdir()
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", empty)
+
+    with pytest.raises(migrate_module.MigrationsNotFoundError) as excinfo:
+        await migrate()
+    assert str(empty) in str(excinfo.value), "в тексте ошибки нет пути, где искали миграции"
+
+
+async def test_migrate_refuses_missing_migrations_dir(database_file, tmp_path, monkeypatch):
+    """Каталога нет вовсе - тот же исход, что и у пустого: ошибка, а не тишина."""
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", tmp_path / "нет-такого-каталога")
+
+    with pytest.raises(migrate_module.MigrationsNotFoundError):
+        await migrate()

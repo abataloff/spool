@@ -51,10 +51,17 @@ async def _check_schema(conn) -> None:
 @app.command()
 def migrate() -> None:
     """Накатить миграции БД."""
+    from spool.migrate import MigrationsNotFoundError
     from spool.migrate import migrate as run_migrate
 
     _setup_logging()
-    asyncio.run(run_migrate())
+    try:
+        asyncio.run(run_migrate())
+    except MigrationsNotFoundError as exc:
+        # Поломка упаковки, а не ошибка пользователя: трейсбек тут ничего не
+        # добавляет, а внятный текст и код 1 останавливают запуск сервиса.
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
 
 
 @app.command()

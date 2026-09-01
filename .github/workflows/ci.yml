@@ -41,3 +41,55 @@ jobs:
 
       - name: Pytest
         run: pytest
+
+  # Отдельный job против собранного пакета, а не дерева репозитория. Тесты выше
+  # ставят проект editable, где spool/ лежит в репе рядом с исходниками, и любая
+  # ошибка упаковки (файл не попал в wheel) для них незаметна: путь сходится
+  # случайно. Здесь ставится настоящий wheel в чистое окружение - ровно то, что
+  # оказывается в образе.
+  package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel
+        run: |
+          pip install build
+          python -m build --wheel --outdir dist .
+
+      # Установка в отдельный venv, а не в системный python: так рядом не
+      # окажется исходного дерева, из которого пакет мог бы дотянуться до
+      # файлов, не попавших в сборку.
+      - name: Install wheel into clean venv
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install dist/*.whl
+
+      # Прогон из каталога, где нет ни spool/, ни migrations/: если миграции не
+      # попали в пакет, накатывать будет нечего и команда обязана упасть.
+      - name: Migrate from installed package
+        run: |
+          mkdir -p /tmp/smoke && cd /tmp/smoke
+          SPOOL_DATABASE_PATH=/tmp/smoke/spool.db /tmp/venv/bin/spool migrate
+          /tmp/venv/bin/python - <<'PY'
+          import sqlite3, sys
+
+          conn = sqlite3.connect("/tmp/smoke/spool.db")
+          tables = {row[0] for row in conn.execute(
+              "SELECT name FROM sqlite_master WHERE type = 'table'"
+          )}
+          applied = [row[0] for row in conn.execute("SELECT name FROM schema_migrations")]
+          missing = {"messages", "chats", "outbox", "media_files"} - tables
+          if missing or not applied:
+              sys.exit(f"схема не накатилась: нет таблиц {missing or '-'}, применено {applied}")
+          print(f"схема на месте, применено миграций: {len(applied)}")
+          PY
