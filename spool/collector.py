@@ -134,10 +134,29 @@ async def run_all() -> None:
     if not sources:
         raise SystemExit("Не настроен ни один источник: заполни SPOOL_TELEGRAM_BOT_TOKENS")
 
+    # Счётчик живых источников: run_source_forever возвращается штатно только
+    # когда источник остановлен навсегда (401). Пока живые есть, смерть одного
+    # не должна ронять остальные, но обязана быть заметной в логе - иначе
+    # апдейты по нему теряются молча. Когда не осталось никого, процесс обязан
+    # выйти с ненулевым кодом: exit 0 оркестратор (Docker с restart:
+    # unless-stopped) принял бы за штатное завершение и перезапустил без
+    # какого-либо признака ошибки.
+    alive = len(sources)
+
+    async def supervise(source: Source) -> None:
+        nonlocal alive
+        await run_source_forever(source)
+        alive -= 1
+        log.error(
+            "[%s] Источник остановлен навсегда, апдейты по нему больше не собираются. "
+            "Живых источников: %s из %s.",
+            source.label, alive, len(sources),
+        )
+
     try:
         # gather без return_exceptions: штатный возврат одного источника (401)
         # не трогает остальные, а первое исключение завершает процесс.
-        await asyncio.gather(*(run_source_forever(s) for s in sources))
+        await asyncio.gather(*(supervise(s) for s in sources))
     except SchemaNotMigratedError as exc:
         # Ошибка общая для всех источников и на лету не лечится: выходим с
         # коротким текстом, оркестратор перезапустит уже после `spool migrate`.
@@ -145,3 +164,10 @@ async def run_all() -> None:
     finally:
         for source in sources:
             await source.close()
+
+    # Сюда попадаем, только когда завершились все источники, то есть живых не
+    # осталось. SystemExit поднимаем здесь, а не внутри supervise: BaseException
+    # из задачи gather всплывает через обработчик событийного цикла, а не через
+    # await, и до вызывающего доходит непредсказуемо.
+    log.error("Все источники остановлены, собирать апдейты больше некому")
+    raise SystemExit(1)

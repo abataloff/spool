@@ -15,7 +15,11 @@ from spool.db import connect
 logger = logging.getLogger(__name__)
 
 # Адреса, на которых допустим запуск без токена: снаружи машины не достучаться.
-LOOPBACK_HOSTS = {"127.0.0.1", "localhost"}
+# Кроме IPv4 и имени хоста сюда входит IPv6-loopback в обеих привычных формах:
+# голой (`::1`, её ждёт uvicorn) и в квадратных скобках (`[::1]`, так пишут в
+# URL и иногда переносят в конфиги). Обе однозначно означают loopback, поэтому
+# принять лишнюю форму безопасно, а отвергнуть - ложное срабатывание.
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
 
 async def require_token(x_spool_token: str | None = Header(default=None)) -> None:
