@@ -91,6 +91,47 @@ spool outbox      # отправка исходящих
 spool api         # REST на :8080
 ```
 
+## Версии и релизы
+
+Схема версий - semver, git-тег с префиксом `v`. Версия пакета берётся из тега
+автоматически (hatch-vcs), дублировать её в коде не нужно.
+
+Выпуск версии:
+
+```bash
+git tag -a v0.1.0 -m "Первый релиз"
+git push origin v0.1.0
+```
+
+После пуша тега workflow `release.yml` собирает образ (linux/amd64 и
+linux/arm64) и публикует его в GHCR с тегами:
+
+| Тег | Пример |
+| --- | --- |
+| полная версия | `ghcr.io/abataloff/spool:0.1.0` |
+| мажор.минор | `ghcr.io/abataloff/spool:0.1` |
+| `latest` | только релизные версии; предрелизы (`v1.0.0-rc1`) `latest` не получают |
+
+Запуск конкретной версии:
+
+```bash
+docker run --rm ghcr.io/abataloff/spool:0.1.0 --help
+```
+
+**Репозиторий приватный, поэтому и пакет в GHCR приватный.** Чтобы стянуть
+образ на сервере, нужен логин с GitHub personal access token со scope
+`read:packages`:
+
+```bash
+docker login ghcr.io -u <github-username>   # пароль - PAT со scope read:packages
+```
+
+Без логина `docker pull` упадёт с `denied`, даже если имя образа верное.
+
+`docker-compose.yml` сейчас собирает образ локально (`build: .`). Чтобы
+использовать опубликованный, замените `build: .` на
+`image: ghcr.io/abataloff/spool:<версия>`.
+
 ## Подключение к Claude Code
 
 ```bash

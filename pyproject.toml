@@ -1,6 +1,6 @@
 [project]
 name = "spool"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Коллектор Telegram-апдейтов с хранением в БД и доступом через MCP/REST"
 requires-python = ">=3.11"
 dependencies = [
@@ -18,8 +18,17 @@ dependencies = [
 spool = "spool.cli:app"
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-vcs"]
 build-backend = "hatchling.build"
+
+# Единственный источник правды для версии - git-тег вида v0.1.0.
+# Префикс "v" hatch-vcs (через setuptools-scm) снимает сам.
+# В Docker сборка идёт без .git, поэтому версию туда передают переменной
+# SETUPTOOLS_SCM_PRETEND_VERSION: hatch-vcs 0.5 своего префикса
+# HATCH_VCS_PRETEND_VERSION не поддерживает - он лишь вызывает
+# setuptools-scm, а тот читает только SETUPTOOLS_SCM_*/VCS_VERSIONING_*.
+[tool.hatch.version]
+source = "vcs"
 
 [tool.hatch.build.targets.wheel]
 packages = ["spool"]

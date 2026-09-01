@@ -1,5 +1,15 @@
 FROM python:3.12-slim
 
+# Версия пакета. Проставляется workflow'ом из git-тега (например 0.1.0).
+# hatch-vcs берёт версию из git, но .git в контекст сборки не попадает
+# (исключён в .dockerignore), поэтому подсказываем версию явно.
+ARG VERSION=0.0.0
+ENV SETUPTOOLS_SCM_PRETEND_VERSION=$VERSION
+
+LABEL org.opencontainers.image.source="https://github.com/abataloff/spool" \
+      org.opencontainers.image.description="Коллектор Telegram-апдейтов с хранением в SQLite, REST и MCP" \
+      org.opencontainers.image.version=$VERSION
+
 WORKDIR /app
 
 COPY pyproject.toml README.md ./

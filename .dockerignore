@@ -1,0 +1,16 @@
+# Не тащим в контекст сборки лишнее.
+# ВАЖНО: README.md, pyproject.toml, migrations/ и spool/ нужны для сборки - их не исключать.
+.git
+.github
+.venv
+venv
+__pycache__
+*.pyc
+.ruff_cache
+.pytest_cache
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.DS_Store
