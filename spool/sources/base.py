@@ -7,6 +7,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 from spool.models import NormalizedMessage, NormalizedUpdate
@@ -48,6 +49,29 @@ class Source(ABC):
         отправку как есть. Источник, не умеющий разметку, вправе его не
         поддерживать, но обязан принять параметр: очередь исходящих общая.
         """
+
+    async def download_file(
+        self,
+        file_id: str,
+        destination: Path,
+        max_size: int | None = None,
+    ) -> int:
+        """Скачивает файл вложения в destination, возвращает записанный размер.
+
+        file_id - непрозрачная ссылка на файл в терминах источника: у Bot API
+        это его file_id, у будущего MTProto-источника туда ляжет сериализованный
+        file reference. Вызывающий берёт её из описания вложения и внутрь не
+        заглядывает, поэтому подпись переживёт смену источника.
+
+        max_size=None означает «предел на усмотрение источника»: у Bot API есть
+        свой жёсткий потолок в 20 МБ, и знать о нём вызывающему необязательно.
+
+        Не abstractmethod намеренно: выкачка файлов - не обязанность источника,
+        а дополнительная возможность. Источник без файлов (и любая заглушка
+        в тестах) остаётся рабочим, не реализуя метод; вызывающий обязан
+        предусмотреть NotImplementedError.
+        """
+        raise NotImplementedError(f"Источник {self.name} не умеет скачивать файлы")
 
     async def close(self) -> None:
         return None

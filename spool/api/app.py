@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from spool import __version__, repository
@@ -143,6 +144,55 @@ async def send(request: SendRequest) -> dict:
             # Негодный ввод - 400 с текстом проверки: без этого FastAPI отдал бы
             # 500, как будто сломался сервис, а не запрос.
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@protected.get("/media/{media_id}")
+async def media(media_id: int) -> FileResponse:
+    """Отдаёт скачанный файл вложения по id записи media_files.
+
+    id и статус приходят в сообщениях (`media_status`, `media_local_path`);
+    файл отдаётся только у записей со статусом done.
+    """
+    async with connect() as conn:
+        cursor = await conn.execute(
+            "SELECT status, local_path, mime_type FROM media_files WHERE id = ?",
+            (media_id,),
+        )
+        row = await cursor.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Нет записи медиа с id {media_id}")
+    status, local_path, mime_type = row["status"], row["local_path"], row["mime_type"]
+    if status != "done" or not local_path:
+        # 409, а не 404: запись существует, но её состояние не позволяет отдать
+        # файл. 404 заставил бы клиента думать, что id неверный, хотя pending
+        # или failed - временные состояния, а skipped - осознанное решение.
+        raise HTTPException(
+            status_code=409,
+            detail=f"Файл не скачан: статус записи {media_id} - {status!r}, "
+            "отдать можно только done",
+        )
+    # Путь в БД относительный; склеиваем с каталогом медиа и проверяем уже
+    # разрешённый результат, а не строку: даже если в БД когда-нибудь попадёт
+    # `../../etc/passwd` или симлинк наружу, эндпоинт не должен превращаться в
+    # произвольное чтение файлов машины.
+    media_root = settings.media_root
+    file_path = (media_root / local_path).resolve()
+    if not file_path.is_relative_to(media_root):
+        logger.error(
+            "Путь записи media_files id=%s выходит за каталог медиа: %r", media_id, local_path
+        )
+        raise HTTPException(
+            status_code=404, detail=f"Файл записи {media_id} недоступен: некорректный путь"
+        )
+    if not file_path.is_file():
+        # Запись есть, а файла нет - удалили руками или каталог не тот. Отдаём
+        # внятную ошибку вместо трейсбека от FileResponse.
+        raise HTTPException(
+            status_code=404,
+            detail=f"Файл записи {media_id} отсутствует на диске "
+            "(скачан, но удалён или каталог медиа не тот)",
+        )
+    return FileResponse(file_path, media_type=mime_type or "application/octet-stream")
 
 
 @protected.post("/cursors")

@@ -1,10 +1,16 @@
-"""REST API: авторизация и трансляция ошибок валидации.
+"""REST API: авторизация, трансляция ошибок валидации и отдача вложений.
 
 Тесты синхронные: TestClient сам крутит приложение вместе с lifespan, а тот
 проверяет, что база доступна и миграции накачены.
+
+Сюда же добавлены проверки MCP-инструмента get_media_path: он решает ровно ту
+же задачу, что и /media - выдать потребителю файл по записи в БД, - и обязан
+так же не выпускать его за каталог медиа. Держать эти проверки рядом
+полезнее, чем разносить по файлам.
 """
 
 import asyncio
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +18,7 @@ from fastapi.testclient import TestClient
 from spool.api.app import app
 from spool.config import settings
 from spool.db import connect
+from spool.mcp.server import get_media_path
 from tests.conftest import API_TOKEN, seed_chat
 
 #: Всё, что обязано требовать токен. /health сюда сознательно не входит.
@@ -123,3 +130,185 @@ def test_send_is_idempotent_over_http(client, chat_id):
     second = client.post("/messages", json=body, headers=headers).json()
 
     assert first["id"] == second["id"]
+
+
+# --- Отдача вложений ------------------------------------------------------
+
+
+@pytest.fixture
+def add_media(migrated):
+    """Заводит запись media_files и возвращает её id.
+
+    Пишем прямо в таблицу, а не через очередь: тут проверяется поведение
+    эндпоинта на произвольном состоянии записи, включая то, которое очередь
+    никогда не создаст (испорченный local_path).
+    """
+    counter = iter(range(1, 1000))
+
+    def add(status: str = "done", local_path: str | None = None, mime_type: str | None = None):
+        async def go() -> int:
+            async with connect() as conn:
+                async with conn.execute(
+                    "INSERT INTO media_files"
+                    " (source, file_unique_id, file_id, type, mime_type, status, local_path)"
+                    " VALUES ('telegram_bot', ?, 'file-1', 'photo', ?, ?, ?) RETURNING id",
+                    (f"uniq-{next(counter)}", mime_type, status, local_path),
+                ) as cursor:
+                    row = await cursor.fetchone()
+            return row["id"]
+
+        return asyncio.run(go())
+
+    return add
+
+
+def put_file(media_directory: Path, relative: str, content: bytes) -> None:
+    path = media_directory / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+
+
+def test_media_returns_the_downloaded_file(client, add_media, media_directory):
+    content = "содержимое картинки".encode()
+    put_file(media_directory, "un/uniq-1.jpg", content)
+    media_id = add_media(local_path="un/uniq-1.jpg", mime_type="image/jpeg")
+
+    response = client.get(f"/media/{media_id}", headers={"X-Spool-Token": API_TOKEN})
+
+    assert response.status_code == 200
+    assert response.content == content, "отдан не тот файл"
+    assert response.headers["content-type"] == "image/jpeg"
+
+
+def test_media_falls_back_to_octet_stream_without_mime_type(client, add_media, media_directory):
+    """У photo Telegram mime_type не присылает - эндпоинт всё равно обязан отдать файл."""
+    put_file(media_directory, "un/uniq-2.jpg", b"body")
+    media_id = add_media(local_path="un/uniq-2.jpg")
+
+    response = client.get(f"/media/{media_id}", headers={"X-Spool-Token": API_TOKEN})
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/octet-stream"
+
+
+def test_media_requires_a_token(client, add_media, media_directory):
+    """Вложения - та же личная переписка, отдавать их без токена нельзя."""
+    content = "секретная картинка".encode()
+    put_file(media_directory, "un/uniq-3.jpg", content)
+    media_id = add_media(local_path="un/uniq-3.jpg")
+
+    assert client.get(f"/media/{media_id}").status_code == 401
+    wrong = client.get(f"/media/{media_id}", headers={"X-Spool-Token": "wrong"})
+    assert wrong.status_code == 401
+    assert content not in wrong.content, "файл утёк вместе с 401"
+
+
+@pytest.mark.parametrize("status", ["pending", "downloading", "failed", "skipped"])
+def test_media_not_downloaded_yet_answers_409(client, add_media, status):
+    """409, а не 404: запись есть, но её состояние не позволяет отдать файл.
+
+    404 заставил бы клиента считать id неверным и выбросить ссылку, хотя
+    pending - это «подожди», а skipped - осознанное решение.
+    """
+    media_id = add_media(status=status)
+
+    response = client.get(f"/media/{media_id}", headers={"X-Spool-Token": API_TOKEN})
+
+    assert response.status_code == 409
+    assert status in response.json()["detail"]
+
+
+def test_media_with_unknown_id_answers_404(client):
+    response = client.get("/media/999999", headers={"X-Spool-Token": API_TOKEN})
+
+    assert response.status_code == 404
+
+
+def test_media_missing_on_disk_answers_404_not_500(client, add_media):
+    """Файл удалили руками: внятная ошибка вместо трейсбека из FileResponse."""
+    media_id = add_media(local_path="un/удалённый.jpg")
+
+    response = client.get(f"/media/{media_id}", headers={"X-Spool-Token": API_TOKEN})
+
+    assert response.status_code == 404, f"вместо 404 пришло {response.status_code}"
+    assert "detail" in response.json()
+
+
+# --- Выход за каталог медиа -----------------------------------------------
+
+
+@pytest.fixture
+def secret_file(tmp_path) -> Path:
+    """Файл рядом с каталогом медиа - цель, до которой не должны дотянуться.
+
+    Каталог медиа в тестах - tmp_path/media, так что `..` из него ведёт
+    ровно сюда.
+    """
+    path = tmp_path / "secret"
+    path.write_bytes("пароли из соседнего каталога".encode())
+    return path
+
+
+def traversal_paths(secret: Path) -> dict[str, str]:
+    return {
+        "relative": "../secret",
+        "deep": "../../../etc/passwd",
+        "absolute": str(secret),
+        "middle": "a/../../secret",
+    }
+
+
+@pytest.mark.parametrize("kind", ["relative", "deep", "absolute", "middle"])
+def test_media_never_serves_a_file_outside_the_media_directory(
+    client, add_media, secret_file, kind
+):
+    """Проверяется разрешённый путь, а не строка в БД.
+
+    Если сюда когда-нибудь попадёт `../../etc/passwd` - хоть от чужого
+    источника, хоть по ошибке миграции, - эндпоинт не должен превращаться в
+    чтение произвольных файлов машины. Ошибка тут молчаливая ровно в обратную
+    сторону: утечка выглядит как успешный ответ 200.
+    """
+    local_path = traversal_paths(secret_file)[kind]
+    # Цель обхода обязана существовать, иначе тест пустой: 404 означал бы
+    # просто «файла нет», а не сработавшую защиту.
+    target = (Path(settings.media_dir) / local_path).resolve()
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(secret_file.read_bytes())
+    media_id = add_media(local_path=local_path)
+
+    response = client.get(f"/media/{media_id}", headers={"X-Spool-Token": API_TOKEN})
+
+    assert response.status_code == 404, f"{kind}: отдан файл вне каталога медиа"
+    assert secret_file.read_bytes() not in response.content, f"{kind}: содержимое утекло"
+
+
+# --- MCP: get_media_path --------------------------------------------------
+
+
+async def test_get_media_path_returns_absolute_path(migrated, media_directory):
+    """MCP отдаёт абсолютный путь: относительный Claude открыть не сможет."""
+    put_file(media_directory, "un/uniq-1.jpg", b"body")
+
+    result = await get_media_path("un/uniq-1.jpg")
+
+    assert Path(result["absolute_path"]).is_absolute()
+    assert Path(result["absolute_path"]).read_bytes() == b"body"
+    assert result["exists"] is True
+
+
+async def test_get_media_path_reports_a_deleted_file(migrated, media_directory):
+    """exists=False - сигнал, что на архив вложения полагаться уже нельзя."""
+    result = await get_media_path("un/пропал.jpg")
+
+    assert result["exists"] is False
+
+
+@pytest.mark.parametrize("kind", ["relative", "deep", "absolute", "middle"])
+async def test_get_media_path_rejects_paths_outside_the_media_directory(
+    migrated, secret_file, kind
+):
+    """Тот же запрет, что и у /media: инструмент не читалка произвольных файлов."""
+    with pytest.raises(ValueError):
+        await get_media_path(traversal_paths(secret_file)[kind])

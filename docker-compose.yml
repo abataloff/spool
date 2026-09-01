@@ -10,6 +10,7 @@ services:
     env_file: .env
     environment:
       SPOOL_DATABASE_PATH: /app/data/spool.db
+      SPOOL_MEDIA_DIR: /app/data/media
     volumes:
       - ./data:/app/data
     restart: unless-stopped
@@ -20,6 +21,26 @@ services:
     env_file: .env
     environment:
       SPOOL_DATABASE_PATH: /app/data/spool.db
+      SPOOL_MEDIA_DIR: /app/data/media
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+
+  # Выкачка вложений. Сервис можно останавливать без потерь: очередь живёт в
+  # самой базе, коллектор продолжает её пополнять, и после запуска воркер
+  # догонит всё накопившееся. Единственный риск от долгого простоя - протухший
+  # file_id у старых сообщений, такие записи уйдут в failed с причиной.
+  media:
+    build: .
+    command: media
+    env_file: .env
+    environment:
+      SPOOL_DATABASE_PATH: /app/data/spool.db
+      # Внутри контейнера рабочий каталог - /app, поэтому дефолтный
+      # относительный ./data/media и так лёг бы в смонтированный том. Пишем
+      # путь явно: он не должен зависеть от того, из какого каталога запущен
+      # процесс, - иначе файлы окажутся вне тома и пропадут с контейнером.
+      SPOOL_MEDIA_DIR: /app/data/media
     volumes:
       - ./data:/app/data
     restart: unless-stopped
@@ -30,6 +51,7 @@ services:
     env_file: .env
     environment:
       SPOOL_DATABASE_PATH: /app/data/spool.db
+      SPOOL_MEDIA_DIR: /app/data/media
       # Дефолт SPOOL_API_HOST - 127.0.0.1 (безопасно для запуска без Docker),
       # но внутри контейнера нужен 0.0.0.0, иначе проброс порта не работает.
       # Это не открывает API наружу: порт публикуется только на loopback хоста

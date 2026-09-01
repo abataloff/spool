@@ -25,6 +25,10 @@ MEDIA_KEYS = (
     "animation", "sticker", "location", "contact", "poll",
 )
 
+# Подмножество MEDIA_KEYS без файла: описание такого вложения сохраняем как
+# прежде, но скачивать у него нечего.
+FILELESS_MEDIA_KEYS = frozenset({"location", "contact", "poll"})
+
 
 def _ts(value: int | None) -> datetime | None:
     return datetime.fromtimestamp(value, tz=UTC) if value else None
@@ -54,11 +58,71 @@ def _chat(chat: dict[str, Any]) -> NormalizedChat:
     )
 
 
+def _largest_photo(sizes: Any) -> dict[str, Any] | None:
+    """Выбирает самый крупный вариант из массива PhotoSize.
+
+    Telegram отдаёт размеры по возрастанию, но документацией этот порядок не
+    закреплён, а file_size у PhotoSize необязателен - полагаться на любое из
+    двух по отдельности нельзя. Сортируем по площади (width/height есть всегда),
+    file_size остаётся уточнением на случай одинаковых сторон.
+    """
+    if not isinstance(sizes, list) or not sizes:
+        return None
+    return max(
+        sizes,
+        key=lambda s: (s.get("width", 0) * s.get("height", 0), s.get("file_size") or 0),
+    )
+
+
+def _file_ref(media_type: str, payload: Any) -> dict[str, Any] | None:
+    """Координаты файла вложения: то, чем его потом можно будет скачать.
+
+    None означает «качать нечего»: location/contact/poll лежат в MEDIA_KEYS
+    наравне с остальными, но файла за ними нет.
+    """
+    if media_type in FILELESS_MEDIA_KEYS:
+        return None
+    # У photo вместо одного объекта приходит массив размеров той же картинки.
+    obj = _largest_photo(payload) if media_type == "photo" else payload
+    if not isinstance(obj, dict) or not obj.get("file_id"):
+        return None
+    return {
+        "file_id": obj["file_id"],
+        # file_unique_id стабилен для одного и того же файла и не зависит от
+        # бота - по нему и дедуплицируется выкачка.
+        "file_unique_id": obj.get("file_unique_id"),
+        # Оба поля необязательные: mime_type не приходит у photo, sticker и
+        # video_note, file_size Telegram иногда не присылает вовсе. thumbnail,
+        # если он есть, сознательно игнорируем - в архив идёт основной файл.
+        "file_size": obj.get("file_size"),
+        "mime_type": obj.get("mime_type"),
+    }
+
+
 def _media(message: dict[str, Any]) -> dict[str, Any] | None:
-    """Сохраняем только описание вложения; сами файлы не выкачиваем."""
+    """Описание вложения плюс координаты файла для последующей выкачки.
+
+    Сам файл тут не качается: поллинг не должен ждать сеть на каждом вложении,
+    этим занимается отдельная очередь, которой хватает полей file_*.
+    """
     for key in MEDIA_KEYS:
         if key in message:
-            return {"type": key, "payload": message[key], "caption": message.get("caption")}
+            file_ref = _file_ref(key, message[key])
+            return {
+                "type": key,
+                "payload": message[key],
+                "caption": message.get("caption"),
+                # has_file отличает «файла у этого типа не бывает» от «файл
+                # есть, но ещё не скачан»: без флага очередь не отличит
+                # location от вложения с поломанным описанием.
+                "has_file": file_ref is not None,
+                **(file_ref or {
+                    "file_id": None,
+                    "file_unique_id": None,
+                    "file_size": None,
+                    "mime_type": None,
+                }),
+            }
     return None
 
 
