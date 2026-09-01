@@ -13,8 +13,9 @@ LABEL org.opencontainers.image.source="https://github.com/abataloff/spool" \
 WORKDIR /app
 
 COPY pyproject.toml README.md ./
+# Миграции лежат внутри пакета (spool/migrations) и ставятся вместе с ним -
+# отдельная копия в /app не нужна и только развела бы два источника правды.
 COPY spool ./spool
-COPY migrations ./migrations
 
 RUN pip install --no-cache-dir .
 

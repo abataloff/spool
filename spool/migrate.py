@@ -1,16 +1,38 @@
-"""Простейший накатчик миграций: нумерованные .sql из migrations/ по порядку."""
+"""Простейший накатчик миграций: нумерованные .sql из spool/migrations по порядку."""
 
 import logging
+from importlib import resources
 from pathlib import Path
 
 from spool.db import connect
 
 log = logging.getLogger(__name__)
 
-MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
+# Миграции лежат внутри пакета и адресуются через importlib.resources, а не
+# относительно исходного дерева. Путь вида `parent.parent / "migrations"` верен
+# только при editable-установке, где spool/ и migrations/ лежат рядом в репе;
+# в собранном пакете (wheel, образ Docker) он указывал бы в site-packages, где
+# каталога нет, - миграции молча не применялись бы.
+MIGRATIONS_DIR = Path(str(resources.files("spool"))) / "migrations"
+
+
+class MigrationsNotFoundError(RuntimeError):
+    """Каталог миграций пуст или отсутствует - накатывать нечего."""
 
 
 async def migrate() -> None:
+    # Пустой каталог - это поломка сборки или упаковки, а не штатный ноль
+    # миграций. Без этой проверки migrate() отрапортовала бы об успехе на
+    # пустой базе, и причину пришлось бы искать по симптому «воркеры не
+    # стартуют, хотя миграции прошли».
+    pending_files = sorted(MIGRATIONS_DIR.glob("*.sql")) if MIGRATIONS_DIR.is_dir() else []
+    if not pending_files:
+        raise MigrationsNotFoundError(
+            f"Каталог миграций пуст или не найден: {MIGRATIONS_DIR}. "
+            "Похоже, пакет собран без файлов миграций."
+        )
+
+    applied_now = 0
     async with connect() as conn:
         await conn.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
@@ -20,7 +42,7 @@ async def migrate() -> None:
         cursor = await conn.execute("SELECT name FROM schema_migrations")
         applied = {row["name"] for row in await cursor.fetchall()}
 
-        for path in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        for path in pending_files:
             if path.name in applied:
                 continue
             log.info("Применяю миграцию %s", path.name)
@@ -35,4 +57,11 @@ async def migrate() -> None:
             await conn.execute(
                 "INSERT INTO schema_migrations (name) VALUES (?)", (path.name,)
             )
-    log.info("Миграции применены")
+            applied_now += 1
+
+    # Числа в логе, а не голое «применены»: по ним сразу видно, что накат
+    # действительно что-то сделал (или что база уже была актуальна).
+    log.info(
+        "Миграции применены: новых %s, всего в базе %s из %s",
+        applied_now, len(applied) + applied_now, len(pending_files),
+    )
