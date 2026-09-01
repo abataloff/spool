@@ -15,7 +15,7 @@ import pytest
 from spool import repository
 from spool.config import settings
 from spool.db import to_db_time
-from spool.media import worker
+from spool.media import backfill, worker
 from spool.sources.telegram.client import FileTooLargeError, TelegramError
 from tests.conftest import DownloadingSource, make_media, make_message, scalar, wait_until
 
@@ -203,6 +203,112 @@ async def test_dedup_does_not_resurrect_a_skipped_file(conn):
     assert await repository.claim_media_batch(conn, 10) == []
 
 
+async def test_failed_file_returns_to_the_queue_on_a_fresh_file_id(conn):
+    """Тот самый сценарий, ради которого писалась вся подсистема.
+
+    Старое вложение протухло и ушло в failed, но ту же картинку прислали
+    заново - и свежим file_id её ещё можно забрать. Если статус остаётся
+    failed, файл не скачает уже никто и никогда, хотя данные для этого есть.
+    """
+    acc = await account_id(conn)
+    await store(conn, acc, 1, media=make_media("uniq-1", file_id="протухший"))
+    media_id = (await only_media_row(conn))["id"]
+    await repository.mark_media_failed(conn, media_id, 4, "file_id протух", retry=False)
+    # Пауза от последней неудачи не должна пережить воскрешение: иначе запись
+    # числится pending, но воркеру не достаётся.
+    await conn.execute(
+        "UPDATE media_files SET next_attempt_at = ? WHERE id = ?",
+        (to_db_time(datetime.now(UTC) + timedelta(days=1)), media_id),
+    )
+
+    second = await store(conn, acc, 2, media=make_media("uniq-1", file_id="свежий"))
+
+    row = await only_media_row(conn)
+    assert row["status"] == "pending", "запись с рабочим file_id осталась похороненной"
+    assert row["file_id"] == "свежий"
+    assert row["attempts"] == 0, "попытки мёртвого file_id пережили воскрешение"
+    assert row["last_error"] is None, "у воскрешённой записи осталась старая ошибка"
+    assert await media_file_id_of(conn, second) == media_id
+    assert [claimed["id"] for claimed in await repository.claim_media_batch(conn, 10)] == [
+        media_id
+    ], "воскрешённая запись до воркера не доехала"
+
+
+async def test_failed_file_with_the_same_file_id_stays_failed(conn):
+    """Тот же file_id - та же неудача: возврат в очередь дал бы вечный круг.
+
+    Пересылок одного сообщения бывают десятки, и каждая заново запускала бы
+    полный цикл попыток по заведомо мёртвому file_id.
+    """
+    acc = await account_id(conn)
+    await store(conn, acc, 1, media=make_media("uniq-1", file_id="протухший"))
+    media_id = (await only_media_row(conn))["id"]
+    await repository.mark_media_failed(conn, media_id, 4, "file_id протух", retry=False)
+
+    await store(conn, acc, 2, media=make_media("uniq-1", file_id="протухший"))
+
+    row = await only_media_row(conn)
+    assert row["status"] == "failed"
+    assert row["attempts"] == 5, "счётчик попыток обнулился без единой причины"
+    assert row["last_error"], "причина неудачи затёрта"
+    assert await repository.claim_media_batch(conn, 10) == [], "мёртвый file_id занял очередь"
+
+
+async def test_failed_file_is_not_revived_when_settings_say_not_to_download(conn):
+    """Воскрешать в очередь стоит только то, что по настройкам вообще качают.
+
+    Иначе файл, который Bot API не отдаёт по размеру, вернулся бы в pending
+    ради гарантированной серии ошибок.
+    """
+    acc = await account_id(conn)
+    await store(conn, acc, 1, media=make_media("uniq-1", media_type="video", file_id="протухший"))
+    media_id = (await only_media_row(conn))["id"]
+    await repository.mark_media_failed(conn, media_id, 4, "file_id протух", retry=False)
+
+    await store(
+        conn,
+        acc,
+        2,
+        media=make_media(
+            "uniq-1",
+            media_type="video",
+            file_id="свежий",
+            file_size=settings.media_max_size + 1,
+        ),
+    )
+
+    assert (await only_media_row(conn))["status"] == "failed"
+    assert await repository.claim_media_batch(conn, 10) == []
+
+
+async def test_skipped_file_is_not_resurrected_even_by_a_fresh_file_id(conn):
+    """Зеркало к воскрешению failed: осознанно пропущенный файл оживать не должен.
+
+    Размер объявлен не всегда, поэтому та же картинка легко приходит второй раз
+    со свежим file_id и без file_size - и это не повод тянуть файл, который
+    Bot API уже отказался отдавать.
+    """
+    acc = await account_id(conn)
+    await store(
+        conn,
+        acc,
+        1,
+        media=make_media(
+            "uniq-big", media_type="video", file_id="старый", file_size=settings.media_max_size + 1
+        ),
+    )
+
+    await store(
+        conn, acc, 2, media=make_media("uniq-big", media_type="video", file_id="свежий",
+                                       file_size=None)
+    )
+
+    row = await only_media_row(conn)
+    assert row["status"] == "skipped", "пропущенный файл вернулся в очередь"
+    assert row["file_id"] == "свежий", "file_id всё-таки должен обновляться"
+    assert await repository.claim_media_batch(conn, 10) == []
+
+
 async def test_different_files_are_stored_separately(conn):
     acc = await account_id(conn)
     await store(conn, acc, 1, media=make_media("uniq-a"))
@@ -313,7 +419,7 @@ async def test_requeue_stale_leaves_a_fresh_lease_alone(conn):
 
 
 async def test_requeue_stale_gives_up_after_max_attempts(conn, monkeypatch):
-    monkeypatch.setattr(repository, "MEDIA_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(settings, "media_max_attempts", 2)
     acc = await account_id(conn)
     await store(conn, acc, 1, media=make_media("uniq-1"))
     media_id = (await only_media_row(conn))["id"]
@@ -436,7 +542,7 @@ async def test_permanent_failure_explains_that_file_id_expired(conn):
 
 async def test_retries_stop_at_max_attempts(conn, monkeypatch):
     """Вечно повторять нельзя: очередь встанет на одном нескачиваемом файле."""
-    monkeypatch.setattr(repository, "MEDIA_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(settings, "media_max_attempts", 2)
     acc = await account_id(conn)
     await store(conn, acc, 1, media=make_media("uniq-1"))
     media_id = (await only_media_row(conn))["id"]
@@ -610,3 +716,136 @@ async def test_media_root_is_consistent_across_consumers(monkeypatch):
     assert worker.media_root() == settings.media_root
     assert "~" not in str(settings.media_root), "`~` не развёрнут в реальный путь"
     assert settings.media_root.is_absolute()
+
+
+# --- Предел попыток -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("max_attempts", "expected"),
+    [(1, "failed"), (5, "pending")],
+)
+async def test_max_attempts_setting_decides_when_retries_stop(
+    conn, monkeypatch, max_attempts, expected
+):
+    """SPOOL_MEDIA_MAX_ATTEMPTS обязан доезжать до очереди, а не только до конфига.
+
+    Ручка бесполезна, если она не меняет поведение: с пределом в одну попытку
+    временная ошибка обязана хоронить запись сразу, а с пятью - откладывать
+    повтор.
+    """
+    monkeypatch.setattr(settings, "media_max_attempts", max_attempts)
+    acc = await account_id(conn)
+    await store(conn, acc, 1, media=make_media("uniq-1"))
+    source = DownloadingSource(label="bot", download_effects=[TelegramError(500, "упал")])
+
+    await worker.process_once(conn, {"bot": source})
+
+    assert (await only_media_row(conn))["status"] == expected
+
+
+# --- Наверстывание очереди (spool media-backfill) --------------------------
+
+
+async def store_with_media_off(conn, acc: int, monkeypatch, *messages) -> list[int]:
+    """Сохраняет сообщения так, будто выкачка была выключена.
+
+    Ровно то состояние, ради которого написан backfill: описание вложения в
+    messages.media есть, записи в media_files нет.
+    """
+    monkeypatch.setattr(settings, "media_enabled", False)
+    try:
+        return [
+            await store(conn, acc, i + 1, media=media) for i, media in enumerate(messages)
+        ]
+    finally:
+        monkeypatch.setattr(settings, "media_enabled", True)
+
+
+async def test_backfill_queues_attachments_missed_while_download_was_off(conn, monkeypatch):
+    """Иначе накопленное за время SPOOL_MEDIA_ENABLED=false не скачается никогда.
+
+    Коллектор идёт вперёд по offset и к старым сообщениям не возвращается, так
+    что после включения выкачки очередь остаётся пустой, а файлы - недоступными.
+    """
+    acc = await account_id(conn)
+    photo, sticker, location = await store_with_media_off(
+        conn,
+        acc,
+        monkeypatch,
+        make_media("uniq-1", media_type="photo"),
+        make_media("uniq-st", media_type="sticker"),
+        make_media(None, media_type="location", file_size=None),
+    )
+    assert await media_rows(conn) == [], "тест проверяет не то: записи завелись сами"
+
+    # batch_size=1 при трёх сообщениях: заодно проверяем, что курсор пачки
+    # двигается и вторая страница не начинается с той же строки.
+    assert await backfill.backfill(conn, batch_size=1) == (2, 3)
+
+    rows = {row["file_unique_id"]: row for row in await media_rows(conn)}
+    assert rows["uniq-1"]["status"] == "pending"
+    assert rows["uniq-1"]["file_id"] == "file-id-1", "нечем качать: file_id не перенесён"
+    assert rows["uniq-st"]["status"] == "skipped", (
+        "правило пропуска разъехалось с обычной постановкой в очередь"
+    )
+    assert await media_file_id_of(conn, photo) == rows["uniq-1"]["id"]
+    assert await media_file_id_of(conn, sticker) == rows["uniq-st"]["id"]
+    assert await media_file_id_of(conn, location) is None, "у location скачивать нечего"
+    assert [row["file_unique_id"] for row in await repository.claim_media_batch(conn, 10)] == [
+        "uniq-1"
+    ]
+
+
+async def test_backfill_run_again_changes_nothing(conn, monkeypatch):
+    """Повторный запуск - штатное дело: команду зовут руками и вслепую.
+
+    Дублей быть не должно, а уже скачанный (done) и осознанно пропущенный
+    (skipped) файлы не должны ни перекачиваться, ни оживать.
+    """
+    acc = await account_id(conn)
+    await store_with_media_off(
+        conn,
+        acc,
+        monkeypatch,
+        make_media("uniq-done", media_type="photo"),
+        make_media("uniq-st", media_type="sticker"),
+        make_media("uniq-1", media_type="photo"),
+    )
+    assert await backfill.backfill(conn) == (3, 3)
+    done_id = await scalar(conn, "SELECT id FROM media_files WHERE file_unique_id = 'uniq-done'")
+    await repository.mark_media_done(conn, done_id, "un/uniq-done.jpg", 4096)
+    before = await media_rows(conn)
+
+    assert await backfill.backfill(conn) == (0, 0), "просмотрены уже разобранные сообщения"
+
+    assert await media_rows(conn) == before, "повторный запуск переписал очередь"
+    assert (await status_of(conn, done_id)) == "done", "скачанный файл вернулся в очередь"
+
+
+async def test_backfill_refuses_to_run_with_download_disabled(conn, monkeypatch):
+    """Молчаливый «заведено 0» на полном архиве вложений - та же тихая потеря.
+
+    При выключенной выкачке постановка в очередь не заводит ничего, так что
+    отчёт о нулевом результате выглядел бы как «наверстывать нечего», хотя
+    наверстывать есть что.
+    """
+    acc = await account_id(conn)
+    await store_with_media_off(conn, acc, monkeypatch, make_media("uniq-1"))
+    monkeypatch.setattr(settings, "media_enabled", False)
+
+    with pytest.raises(backfill.MediaDisabledError):
+        await backfill.backfill(conn)
+
+    assert await media_rows(conn) == []
+
+
+async def test_backfill_does_not_touch_a_queue_that_is_already_full(conn):
+    """На нормально работавшем архиве команде делать нечего."""
+    acc = await account_id(conn)
+    await store(conn, acc, 1, media=make_media("uniq-1"))
+    before = await media_rows(conn)
+
+    assert await backfill.backfill(conn) == (0, 0)
+
+    assert await media_rows(conn) == before
