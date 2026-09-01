@@ -40,6 +40,27 @@ def client(chat_id, monkeypatch):
         yield test_client
 
 
+def test_api_refuses_to_start_without_token_on_public_host(migrated, monkeypatch):
+    """Главная гарантия из issue #4: пустой токен на не-loopback адресе - это
+    открытый наружу архив личной переписки, сервис обязан упасть на старте."""
+    monkeypatch.setattr(settings, "api_token", "")
+    monkeypatch.setattr(settings, "api_host", "0.0.0.0")
+
+    with pytest.raises(RuntimeError, match="SPOOL_API_TOKEN"), TestClient(app):
+        pass
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1", "[::1]"])
+def test_api_starts_without_token_on_loopback(migrated, monkeypatch, host):
+    """Зеркальная проверка: на loopback (включая обе формы IPv6) пустой токен
+    допустим - снаружи машины до сервиса не достучаться."""
+    monkeypatch.setattr(settings, "api_token", "")
+    monkeypatch.setattr(settings, "api_host", host)
+
+    with TestClient(app) as test_client:
+        assert test_client.get("/health").status_code == 200
+
+
 def test_health_needs_no_token(client):
     """Мониторинг не научишь секретам, поэтому /health открыт."""
     response = client.get("/health")

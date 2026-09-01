@@ -127,3 +127,30 @@ async def test_messages_from_updates_are_searchable_after_collection(migrated):
     async with connect() as conn:
         rows = await repository.search_messages(conn, "сообщение")
     assert len(rows) == 2
+
+
+async def test_run_all_exits_nonzero_when_every_source_dies(migrated, monkeypatch):
+    """Смерть всех источников - отказ, и код выхода обязан это показывать.
+
+    С кодом 0 оркестратор (Docker с restart: unless-stopped) счёл бы выход
+    штатным и перезапускал бы контейнер по кругу, ничем не выдавая ошибку.
+    """
+    dead = FakeSource("bot", updates(1), poll_error=TelegramError(401, "Unauthorized"))
+    monkeypatch.setattr(collector, "build_sources", lambda: [dead])
+
+    with pytest.raises(SystemExit) as exc:
+        await collector.run_all()
+
+    assert exc.value.code == 1, "процесс завершился без признака ошибки"
+
+
+async def test_run_all_survives_death_of_one_source(migrated, monkeypatch):
+    """Пока жив хоть один источник, процесс работает - но смерть заметна в логе."""
+    dead = FakeSource("dead", updates(1), poll_error=TelegramError(401, "Unauthorized"))
+    alive = FakeSource("alive", updates(2))
+    monkeypatch.setattr(collector, "build_sources", lambda: [dead, alive])
+
+    # Живой источник поллит бесконечно, поэтому ограничиваем ожидание: важно,
+    # что процесс НЕ завершился из-за смерти соседа.
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(collector.run_all(), timeout=0.5)
