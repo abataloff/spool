@@ -2,6 +2,9 @@
 
 import shutil
 
+import aiosqlite
+import pytest
+
 from spool import migrate as migrate_module
 from spool.db import connect
 from spool.migrate import migrate
@@ -97,3 +100,78 @@ async def test_migrate_creates_full_schema(database_file):
             names = {row["name"] for row in await cursor.fetchall()}
 
     assert {"accounts", "people", "chats", "raw_updates", "messages", "cursors", "outbox"} <= names
+
+
+async def test_media_migration_on_database_with_history_keeps_data(
+    database_file, tmp_path, monkeypatch
+):
+    """003 накатывается на архив, собранный до появления выкачки вложений.
+
+    Это и есть боевой сценарий: база у пользователя уже год как наполняется,
+    и обновление сервиса не имеет права ни потерять сообщения, ни оставить
+    поиск без индекса.
+    """
+    all_migrations = migrate_module.MIGRATIONS_DIR
+    before_media = tmp_path / "migrations_before_media"
+    before_media.mkdir()
+    for name in ("001_init.sql", "002_outbox_parse_mode.sql"):
+        shutil.copy(all_migrations / name, before_media)
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", before_media)
+
+    await migrate()
+    async with connect() as conn:
+        await seed_rows(conn)
+        assert "media_file_id" not in await columns(conn, "messages")
+
+    # См. комментарий в тесте выше: именно setattr, а не monkeypatch.undo().
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", all_migrations)
+    await migrate()
+
+    async with connect() as conn:
+        assert "media_file_id" in await columns(conn, "messages"), "003 не применилась"
+        assert await scalar(conn, "SELECT COUNT(*) FROM media_files") == 0
+        assert await scalar(conn, "SELECT COUNT(*) FROM messages") == 1
+        assert await scalar(conn, "SELECT text FROM messages") == "сообщение до миграции"
+        assert await scalar(conn, "SELECT media_file_id FROM messages") is None, (
+            "старым сообщениям приписался несуществующий файл"
+        )
+        assert await scalar(conn, "SELECT text FROM outbox") == "ещё не ушло"
+        # Индекс FTS живёт отдельной таблицей и от ALTER TABLE messages
+        # разъехаться не должен: молча потерянный поиск заметят нескоро.
+        assert await scalar(
+            conn, "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'сообщение'"
+        ) == 1
+
+        # Схема после наката рабочая: новое сообщение и пишется, и находится.
+        await conn.execute(
+            "INSERT INTO messages (chat_id, account_id, external_message_id, direction,"
+            " text, sent_at) VALUES (1, 1, 11, 'in', 'сообщение после миграции',"
+            " '2026-01-02 12:00:00')"
+        )
+        assert await scalar(
+            conn, "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'после'"
+        ) == 1
+
+
+async def test_media_files_status_check_rejects_unknown_status(migrated):
+    """CHECK на статус - последняя защита от опечатки, которая спрячет файл из очереди."""
+    async with connect() as conn:
+        with pytest.raises(aiosqlite.IntegrityError):
+            await conn.execute(
+                "INSERT INTO media_files (source, file_unique_id, file_id, type, status)"
+                " VALUES ('telegram_bot', 'uniq-1', 'f-1', 'photo', 'выкачивается')"
+            )
+
+
+async def test_media_files_are_unique_per_source_and_file(migrated):
+    """Дедуп держится на UNIQUE: без него один файл заведётся дважды."""
+    async with connect() as conn:
+        await conn.execute(
+            "INSERT INTO media_files (source, file_unique_id, file_id, type)"
+            " VALUES ('telegram_bot', 'uniq-1', 'f-1', 'photo')"
+        )
+        with pytest.raises(aiosqlite.IntegrityError):
+            await conn.execute(
+                "INSERT INTO media_files (source, file_unique_id, file_id, type)"
+                " VALUES ('telegram_bot', 'uniq-1', 'f-2', 'photo')"
+            )

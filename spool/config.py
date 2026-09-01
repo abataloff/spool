@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -25,10 +26,40 @@ class Settings(BaseSettings):
     api_token: str = ""
 
     poll_timeout: int = 30
+
+    # Выкачка вложений. file_id в архиве не вечен, поэтому файлы складываются
+    # рядом с базой. 20 МБ - жёсткий предел Bot API на скачивание, больше он
+    # просто не отдаёт; ставить выше бессмысленно.
+    media_enabled: bool = True
+    media_dir: str = "./data/media"
+    media_max_size: int = 20 * 1024 * 1024
+    media_skip_types: str = "sticker"
+    media_poll_interval: float = 1.0
     outbox_poll_interval: float = 1.0
     outbox_max_attempts: int = 5
 
     log_level: str = "INFO"
+
+    @property
+    def media_root(self) -> Path:
+        """Каталог медиа, приведённый к абсолютному пути.
+
+        Единая точка на всех потребителей: воркер пишет файлы, API их отдаёт,
+        MCP собирает абсолютные пути. Раньше каждый разворачивал путь сам, и
+        `~` в настройке разъезжался - воркер писал в домашний каталог, а API
+        искал в подкаталоге `~` рядом с рабочим. В базе при этом `done`, файлы
+        на диске есть, а достать их нельзя.
+        """
+        return Path(self.media_dir).expanduser().resolve()
+
+    @property
+    def skipped_media_types(self) -> set[str]:
+        """Типы вложений, которые не выкачиваем.
+
+        Стикеры по умолчанию пропускаются: они повторяются в переписке
+        постоянно и ценности как архивный материал не несут.
+        """
+        return {t.strip() for t in self.media_skip_types.split(",") if t.strip()}
 
     @property
     def bots(self) -> list[BotCredentials]:

@@ -10,6 +10,7 @@ from datetime import datetime
 from mcp.server.mcpserver import MCPServer
 
 from spool import repository
+from spool.config import settings
 from spool.db import connect
 
 server = MCPServer("spool")
@@ -37,9 +38,37 @@ async def get_messages(
     """Сообщения чата, новые сверху.
 
     after_id - только новее указанного id (для дочитывания), before_id - листать в прошлое.
+
+    У сообщений с вложением заполнены media_status и media_local_path.
+    media_status: pending / downloading - ещё качается, failed - не скачался,
+    skipped - пропущен намеренно (например стикер), done - файл лежит на диске.
+    media_local_path заполнен только при done и относителен каталогу медиа
+    (SPOOL_MEDIA_DIR); чтобы открыть файл, получите абсолютный путь через
+    get_media_path, а не склеивайте пути сами.
     """
     async with connect() as conn:
         return await repository.get_messages(conn, chat_id, after_id, before_id, limit)
+
+
+@server.tool()
+async def get_media_path(media_local_path: str) -> dict:
+    """Абсолютный путь к скачанному вложению по media_local_path из get_messages.
+
+    Файлы лежат на этой же машине, их можно читать напрямую (Read и т.п.).
+    Возвращает absolute_path и exists; exists=False значит, что файл удалили
+    с диска, - тогда полагаться на архив вложения уже нельзя.
+    """
+    # Путь склеивается с каталогом медиа и проверяется после разрешения:
+    # инструмент не должен превращаться в чтение произвольных файлов, если
+    # ему передадут `../../...` вместо значения из get_messages.
+    media_root = settings.media_root
+    absolute = (media_root / media_local_path).resolve()
+    if not absolute.is_relative_to(media_root):
+        raise ValueError(
+            f"Путь {media_local_path!r} выходит за каталог медиа - "
+            "передавайте media_local_path из get_messages как есть"
+        )
+    return {"absolute_path": str(absolute), "exists": absolute.is_file()}
 
 
 @server.tool()

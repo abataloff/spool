@@ -8,11 +8,12 @@
 
 import logging
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 from spool.models import NormalizedMessage, NormalizedUpdate
 from spool.sources.base import Source
-from spool.sources.telegram.client import TelegramClient, TelegramError
+from spool.sources.telegram.client import DEFAULT_MAX_FILE_SIZE, TelegramClient, TelegramError
 from spool.sources.telegram.normalize import ALLOWED_UPDATES, normalize_message, normalize_update
 
 log = logging.getLogger(__name__)
@@ -74,3 +75,17 @@ class TelegramBotSource(Source):
             parse_mode=parse_mode,
         )
         return normalize_message(result, direction="out")
+
+    async def download_file(
+        self,
+        file_id: str,
+        destination: Path,
+        max_size: int | None = None,
+    ) -> int:
+        # None - «предел по умолчанию»: для Bot API это его же потолок в 20 МБ,
+        # выше которого getFile файл всё равно не отдаст.
+        return await self._client.download_file(
+            file_id,
+            destination,
+            max_size if max_size is not None else DEFAULT_MAX_FILE_SIZE,
+        )
