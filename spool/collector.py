@@ -11,13 +11,24 @@ import logging
 
 from spool import repository
 from spool.config import settings
-from spool.db import connect, transaction
+from spool.db import connect, ensure_schema, transaction
 from spool.sources.base import Source
 from spool.sources.telegram import TelegramBotSource
+from spool.sources.telegram.client import TelegramError
 
 log = logging.getLogger(__name__)
 
 RECONNECT_DELAY = 5
+# Потолок backoff: чаще долбиться в стабильно падающий источник смысла нет,
+# а реже - слишком долго не замечать, что причина сбоя устранена.
+MAX_RECONNECT_DELAY = 300
+# Продержался дольше - значит сбой новый, а не продолжение прежней серии:
+# паузу перезапуска можно сбросить к начальной.
+STABLE_RUN_SECONDS = 60
+
+
+class SchemaNotMigratedError(Exception):
+    """В базе нет схемы. Без `spool migrate` не исправится, перезапуск бессмыслен."""
 
 
 async def run_source(source: Source) -> None:
@@ -29,6 +40,15 @@ async def run_source(source: Source) -> None:
     # базу, и открытая транзакция заблокировала бы её на всё ожидание long
     # polling - до poll_timeout секунд простоя для API, MCP и outbox-воркера.
     async with connect() as conn:
+        # Проверяем схему до первых запросов, иначе упадём на невнятном
+        # `no such table`. ensure_schema кидает голый RuntimeError, поэтому
+        # заворачиваем его в свой тип прямо у места вызова: так
+        # run_source_forever не придётся ловить все RuntimeError подряд.
+        try:
+            await ensure_schema(conn)
+        except RuntimeError as exc:
+            raise SchemaNotMigratedError(str(exc)) from exc
+
         async with transaction(conn):
             account = await repository.upsert_account(
                 conn, source.name, source.label, identity.get("external_id"),
@@ -60,17 +80,46 @@ async def run_source(source: Source) -> None:
 
 
 async def run_source_forever(source: Source) -> None:
-    """Перезапускает поллинг после любой ошибки: простой коллектора = потеря апдейтов."""
+    """Перезапускает поллинг после сбоя: простой коллектора = потеря апдейтов.
+
+    Пауза между перезапусками растёт экспоненциально до потолка, чтобы
+    повторяющаяся ошибка не засыпала лог. Неисправимое не перезапускаем:
+    отсутствие схемы уходит наверх и роняет весь процесс, а 401 останавливает
+    только этот источник - остальные продолжают работать.
+    """
+    loop = asyncio.get_running_loop()
+    delay = RECONNECT_DELAY
     while True:
+        started = loop.time()
         try:
             await run_source(source)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            log.exception(
-                "[%s] Коллектор упал, перезапуск через %s с", source.label, RECONNECT_DELAY
-            )
-            await asyncio.sleep(RECONNECT_DELAY)
+        except SchemaNotMigratedError:
+            # Перезапуск не накатит миграции: отдаём наверх, run_all остановит
+            # процесс с одной внятной ошибкой вместо потока трейсбеков.
+            raise
+        except Exception as exc:
+            if isinstance(exc, TelegramError) and exc.code == 401:
+                log.error(
+                    "[%s] Telegram ответил 401 Unauthorized: токен неверен или отозван, "
+                    "перезапуск это не починит. Источник остановлен - поправьте токен "
+                    "в SPOOL_TELEGRAM_BOT_TOKENS и перезапустите коллектор.",
+                    source.label,
+                )
+                return
+            if loop.time() - started >= STABLE_RUN_SECONDS:
+                delay = RECONNECT_DELAY
+            if isinstance(exc, TelegramError) and exc.code == 409:
+                # Причину и способ починки 409 уже подробно объяснил источник -
+                # не дублируем и не добавляем трейсбек, только называем паузу.
+                log.error("[%s] Перезапуск через %s с", source.label, delay)
+            else:
+                log.exception(
+                    "[%s] Коллектор упал, перезапуск через %s с", source.label, delay
+                )
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, MAX_RECONNECT_DELAY)
 
 
 def build_sources() -> list[Source]:
@@ -86,7 +135,13 @@ async def run_all() -> None:
         raise SystemExit("Не настроен ни один источник: заполни SPOOL_TELEGRAM_BOT_TOKENS")
 
     try:
+        # gather без return_exceptions: штатный возврат одного источника (401)
+        # не трогает остальные, а первое исключение завершает процесс.
         await asyncio.gather(*(run_source_forever(s) for s in sources))
+    except SchemaNotMigratedError as exc:
+        # Ошибка общая для всех источников и на лету не лечится: выходим с
+        # коротким текстом, оркестратор перезапустит уже после `spool migrate`.
+        raise SystemExit(str(exc)) from exc
     finally:
         for source in sources:
             await source.close()

@@ -98,3 +98,18 @@ def row_to_dict(row: aiosqlite.Row, json_fields: tuple[str, ...] = ()) -> dict[s
         if field in result:
             result[field] = load_json(result[field])
     return result
+
+
+async def ensure_schema(conn: aiosqlite.Connection) -> None:
+    """Падает с внятным текстом, если миграции не накачены.
+
+    Без этой проверки процесс умирает на первом же запросе с `no such table`,
+    а у коллектора это ещё и превращается в вечный цикл перезапусков.
+    """
+    row = await conn.execute_fetchall(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
+    )
+    if not row:
+        raise RuntimeError(
+            f"В базе {db_path()} нет таблицы messages. Выполните `spool migrate` перед запуском."
+        )

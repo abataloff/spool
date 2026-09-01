@@ -14,6 +14,14 @@ dependencies = [
     "mcp>=2.1",
 ]
 
+[project.optional-dependencies]
+# Всё, что нужно для тестов и линта; в рантайме сервису не требуется.
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+]
+
 [project.scripts]
 spool = "spool.cli:app"
 
@@ -35,3 +43,19 @@ packages = ["spool"]
 
 [tool.ruff]
 line-length = 100
+
+[tool.ruff.lint]
+# Набор правил задан явно, а не оставлен по умолчанию: умолчания ruff меняются
+# от версии к версии, и обновление линтера иначе красило бы CI на коде, который
+# никто не трогал. E4/E7/E9 + F - прежние умолчания, I - порядок импортов,
+# W - хвостовые пробелы и прочий мусор в конце строк.
+select = ["E4", "E5", "E7", "E9", "F", "I", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# auto: асинхронные тесты не нужно помечать декоратором, их и так большинство.
+asyncio_mode = "auto"
+# Своя петля событий на каждый тест: общая переживала бы утечку задач из
+# упавшего теста в следующий.
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"

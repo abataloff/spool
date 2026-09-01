@@ -79,11 +79,18 @@ class TelegramClient:
         )
 
     async def send_message(
-        self, chat_id: str, text: str, reply_to_message_id: int | None = None
+        self,
+        chat_id: str,
+        text: str,
+        reply_to_message_id: int | None = None,
+        parse_mode: str | None = None,
     ) -> dict[str, Any]:
+        # parse_mode=None до Telegram не доедет: call отбрасывает пустые
+        # параметры, а отсутствующий parse_mode - это и есть «без разметки».
         return await self.call(
             "sendMessage",
             chat_id=chat_id,
             text=text,
             reply_to_message_id=reply_to_message_id,
+            parse_mode=parse_mode,
         )

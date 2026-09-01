@@ -36,9 +36,18 @@ class Source(ABC):
 
     @abstractmethod
     async def send_message(
-        self, external_chat_id: str, text: str, reply_to_external_id: int | None = None
+        self,
+        external_chat_id: str,
+        text: str,
+        reply_to_external_id: int | None = None,
+        parse_mode: str | None = None,
     ) -> NormalizedMessage:
-        """Отправляет сообщение и возвращает его в нормализованном виде."""
+        """Отправляет сообщение и возвращает его в нормализованном виде.
+
+        parse_mode - режим разметки текста в терминах источника; None означает
+        отправку как есть. Источник, не умеющий разметку, вправе его не
+        поддерживать, но обязан принять параметр: очередь исходящих общая.
+        """
 
     async def close(self) -> None:
         return None

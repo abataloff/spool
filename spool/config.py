@@ -17,7 +17,10 @@ class Settings(BaseSettings):
     database_path: str = "./data/spool.db"
     telegram_bot_tokens: str = ""
 
-    api_host: str = "0.0.0.0"
+    # Loopback по умолчанию: API отдаёт личную переписку, случайно выставить его
+    # наружу нельзя. В Docker внутри контейнера нужен 0.0.0.0 - он задаётся
+    # явно через SPOOL_API_HOST в docker-compose.yml.
+    api_host: str = "127.0.0.1"
     api_port: int = 8080
     api_token: str = ""
 

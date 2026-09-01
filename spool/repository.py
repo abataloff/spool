@@ -8,6 +8,23 @@ import aiosqlite
 from spool.db import dump_json, load_json, now_db_time, row_to_dict, to_db_time
 from spool.models import NormalizedMessage, NormalizedUpdate
 
+#: Режимы разметки, которые понимает Bot API. Markdown - устаревший, оставлен
+#: только ради совместимости; для нового текста стоит брать MarkdownV2 или HTML.
+PARSE_MODES = ("MarkdownV2", "HTML", "Markdown")
+
+#: Предел sendMessage на текст сообщения. Считается в символах Unicode, а не в
+#: байтах, поэтому меряем len() строки, а не длину её кодировки. У подписи к
+#: медиа предел другой (1024), но подписи сервис пока не отправляет.
+TELEGRAM_TEXT_LIMIT = 4096
+
+
+class OutboxValidationError(ValueError):
+    """Исходящее не прошло проверку на входе и в очередь не попало.
+
+    Отдельный тип нужен, чтобы вызывающие (REST, MCP) отличали «пользователь
+    прислал негодные данные» от внутреннего сбоя и отвечали 4xx, а не 500.
+    """
+
 
 def _fts_match_query(query: str) -> str:
     """Пользовательский ввод -> безопасное выражение для FTS5 MATCH.
@@ -336,24 +353,78 @@ async def mark_read(
     return row["last_seen_message_id"]
 
 
+def telegram_text_length(text: str) -> int:
+    """Длина так, как её считает Telegram: в кодовых единицах UTF-16.
+
+    Символы вне BMP (эмодзи и часть иероглифов) занимают там две единицы, и
+    len() их недосчитывает. Иначе текст из 4096 «символов» с эмодзи проходит
+    валидацию, получает 400 от Bot API и молча оседает в failed - при том что
+    вызывающему на постановку в очередь уже ответили успехом.
+    """
+    return len(text.encode("utf-16-le")) // 2
+
+
+def validate_outbox_text(text: str, parse_mode: str | None = None) -> None:
+    """Проверяет то, что Telegram всё равно отверг бы, но уже после постановки.
+
+    Проверка живёт здесь, а не в REST-слое, потому что enqueue_outbox - единая
+    точка входа в очередь для REST, MCP и CLI. Отказ на входе лучше отказа при
+    отправке: 4xx от Bot API воркер считает постоянной ошибкой и сразу ставит
+    записи failed, а тот, кто её создал, к этому моменту давно получил ответ и
+    об ошибке не узнает.
+    """
+    if parse_mode is not None and parse_mode not in PARSE_MODES:
+        raise OutboxValidationError(
+            f"Неизвестный parse_mode {parse_mode!r}. Допустимые значения: "
+            f"{', '.join(PARSE_MODES)}, либо не указывать - тогда текст уйдёт без разметки"
+        )
+
+    # Слишком длинный текст отклоняем, а не режем и не разбиваем на части.
+    # Резать - незаметная потеря данных: отправитель не узнает, что хвост не
+    # дошёл до адресата. Разбивать - удобнее всего вызывающему, но рвёт сразу
+    # два инварианта: idempotency_key перестаёт соответствовать одной записи
+    # (повтор с тем же ключом уже не может вернуть «ту самую» запись), а
+    # граница части может прийтись на середину разметки parse_mode - незакрытый
+    # тег ломает разбор всего, что после разрыва. Отказ же приходит вызывающему
+    # синхронно и с цифрами: он знает смысл своего текста и разобьёт его
+    # осмысленно, своими ключами и не порвав разметку.
+    length = telegram_text_length(text)
+    if length > TELEGRAM_TEXT_LIMIT:
+        raise OutboxValidationError(
+            f"Текст длиннее предела Telegram: {length} символов при пределе "
+            f"{TELEGRAM_TEXT_LIMIT}. Разбейте его на несколько сообщений - каждое "
+            f"со своим idempotency_key"
+        )
+
+
 async def enqueue_outbox(
     conn: aiosqlite.Connection,
     chat_id: int,
     text: str,
     idempotency_key: str,
     reply_to_external_id: int | None = None,
+    parse_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Ставит исходящее в очередь. Повторный вызов с тем же ключом вернёт существующую запись."""
+    """Ставит исходящее в очередь. Повторный вызов с тем же ключом вернёт существующую запись.
+
+    parse_mode - режим разметки Bot API (см. PARSE_MODES); None означает
+    отправку как есть, без форматирования. Негодный ввод отклоняется
+    OutboxValidationError до записи в очередь.
+    """
+    validate_outbox_text(text, parse_mode)
+
     # DO UPDATE вместо DO NOTHING: при DO NOTHING конфликтная строка не попадает
     # в RETURNING, а вызывающему нужен id уже стоящей в очереди записи.
+    # Записанный parse_mode при конфликте не трогаем по той же причине, что и
+    # текст: у ключа идемпотентности одно сообщение, и оно уже могло уйти.
     async with conn.execute(
         """
-        INSERT INTO outbox (chat_id, text, idempotency_key, reply_to_external_id)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO outbox (chat_id, text, idempotency_key, reply_to_external_id, parse_mode)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (idempotency_key) DO UPDATE SET text = outbox.text
         RETURNING id, status, external_message_id
         """,
-        (chat_id, text, idempotency_key, reply_to_external_id),
+        (chat_id, text, idempotency_key, reply_to_external_id, parse_mode),
     ) as cursor:
         row = await cursor.fetchone()
     return row_to_dict(row)
