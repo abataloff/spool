@@ -7,7 +7,7 @@ from datetime import datetime
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel
 
-from spool import repository
+from spool import __version__, repository
 from spool.config import settings
 from spool.db import connect
 
@@ -33,7 +33,12 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="spool", version="0.1.0", lifespan=lifespan, dependencies=[Depends(require_token)])
+app = FastAPI(
+    title="spool",
+    version=__version__,
+    lifespan=lifespan,
+    dependencies=[Depends(require_token)],
+)
 
 
 class SendRequest(BaseModel):
@@ -53,7 +58,8 @@ class MarkReadRequest(BaseModel):
 async def health() -> dict[str, str]:
     async with connect() as conn:
         await conn.execute("SELECT 1")
-    return {"status": "ok"}
+    # Версию отдаём наружу, чтобы по живому сервису было видно, какой образ крутится.
+    return {"status": "ok", "version": __version__}
 
 
 @app.get("/chats")

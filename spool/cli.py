@@ -3,9 +3,31 @@ import logging
 
 import typer
 
+from spool import __version__
 from spool.config import settings
 
 app = typer.Typer(help="spool - архив Telegram-переписки с доступом через MCP и REST")
+
+
+def _version_callback(value: bool) -> None:
+    # is_eager + Exit: версию нужно напечатать до разбора подкоманд, чтобы
+    # `spool --version` работал сам по себе, без указания команды.
+    if value:
+        typer.echo(__version__)
+        raise typer.Exit()
+
+
+@app.callback()
+def main(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        help="Показать версию и выйти.",
+        is_eager=True,
+        callback=_version_callback,
+    ),
+) -> None:
+    """spool - архив Telegram-переписки с доступом через MCP и REST."""
 
 
 def _setup_logging() -> None:
