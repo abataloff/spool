@@ -6,20 +6,22 @@ cookie-сессии, остальное остаётся программным 
 """
 
 import logging
+import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import aiosqlite
 from fastapi import APIRouter, Form, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from spool import __version__, repository
+from spool import __version__, auth, repository
 from spool.admin import session as admin_session
 from spool.admin import throttle
 from spool.config import settings
-from spool.db import connect, transaction
+from spool.db import connect, from_db_time, transaction
 from spool.media.serve import (
     MediaUnavailableError,
     resolve_media_file,
@@ -142,7 +144,15 @@ SECURITY_HEADERS = {
 }
 
 
-def _page(request: Request, name: str, session: dict, **context: Any) -> HTMLResponse:
+def _page(
+    request: Request, name: str, session: dict, status_code: int = 200, **context: Any
+) -> HTMLResponse:
+    """Страница панели с общим для всех шаблонов контекстом.
+
+    status_code - для случаев, когда страница рисуется вместе с отказом: форма
+    с негодным вводом должна вернуться к человеку целиком и с объяснением, а не
+    заготовкой 422 на английском.
+    """
     return templates.TemplateResponse(
         request,
         name,
@@ -152,6 +162,7 @@ def _page(request: Request, name: str, session: dict, **context: Any) -> HTMLRes
             "media_enabled": settings.media_enabled,
             **context,
         },
+        status_code=status_code,
     )
 
 
@@ -485,3 +496,268 @@ async def media_retry(request: Request, media_id: int, csrf_token: str = Form(""
             "Запись изменилась, действие не применено - обновите страницу", status_code=409
         )
     return RedirectResponse("/admin/media", status_code=303)
+
+
+# --- Интеграции -------------------------------------------------------------
+#
+# Ключи живут в таблице integration_keys, выпуск и хеширование - в spool/auth.py,
+# запросы - в spool/repository.py. Панель не заводит ничего своего: те же ключи
+# выпускает и отзывает `spool keys`, и разъехаться две двери к одному замку не
+# должны.
+
+#: Значение только что выпущенного ключа, ожидающее показа: хеш cookie сессии
+#: -> (id ключа, значение, когда протухнет, по monotonic).
+#:
+#: В памяти процесса, а не в базе: в базе лежит только хеш, и складывать туда
+#: значение хотя бы на минуту значило бы отменить единственную гарантию, ради
+#: которой хеш и хранится. И не в адресе редиректа: путь запроса попадает в
+#: журнал доступа uvicorn, а значению ключа в логах не место.
+#:
+#: Ключ словаря - хеш cookie, то есть значение достаётся ровно той сессии,
+#: которая ключ выпустила: вкладка другого вошедшего чужой ключ не подхватит.
+#:
+#: Панель живёт в одном процессе с REST (`spool api` поднимает uvicorn без
+#: воркеров), поэтому POST и следующий за ним GET приходят в ту же память. Цена
+#: решения честная: перезапуск сервиса ровно между выпуском и показом теряет
+#: значение - такой ключ отзывают и выпускают заново, как любой потерянный.
+_issued_values: dict[str, tuple[int, str, float]] = {}
+
+#: Сколько значение ждёт своего показа. Штатно его забирает редирект через доли
+#: секунды; срок нужен на случай, когда страница так и не открылась (закрыли
+#: вкладку, оборвалась сеть) - секрету незачем лежать в памяти до перезапуска.
+ISSUED_VALUE_TTL = 300.0
+
+
+def _remember_issued_value(session: dict, key_id: int, value: str) -> None:
+    """Кладёт значение до первого показа. Подробности - у _issued_values.
+
+    Слот у сессии один, и второй выпуск подряд затирает непоказанное значение
+    первого. В браузере такого не бывает: выпуск отвечает редиректом, и
+    значение показывается до того, как форму можно отправить снова.
+    """
+    now = time.monotonic()
+    # Заодно выметаем невостребованное: заводить планировщик ради словаря, в
+    # который пишут по разу на выпущенный ключ, незачем.
+    for stale in [
+        token_hash for token_hash, (_, _, deadline) in _issued_values.items() if deadline <= now
+    ]:
+        del _issued_values[stale]
+    _issued_values[session["token_hash"]] = (key_id, value, now + ISSUED_VALUE_TTL)
+
+
+def _take_issued_value(session: dict) -> tuple[int, str] | None:
+    """Забирает значение на показ - ровно один раз.
+
+    pop, а не чтение: второй раз значение брать неоткуда, и обновление страницы
+    обязано это подтверждать, а не делать вид, что ключ где-то лежит.
+    """
+    stored = _issued_values.pop(session["token_hash"], None)
+    if stored is None:
+        return None
+    key_id, value, deadline = stored
+    return None if deadline <= time.monotonic() else (key_id, value)
+
+
+def _local_time(value: str | None) -> str:
+    """Время из базы для чтения глазами: в зоне машины и с её пометкой.
+
+    В базе время хранится в UTC, и печатать его как есть нельзя: ключ,
+    отозванный в 01:02 по местному времени, показывался бы вчерашним числом. По
+    этой же строке человек решает, жив ли ключ, - поэтому и год, и имя зоны.
+
+    Своя копия, а не импорт одноимённой функции из spool/cli.py: тянуть в
+    веб-процесс модуль команд, а с ним typer и весь CLI, ради одной строки
+    формата - плохой обмен.
+    """
+    moment = from_db_time(value)
+    return f"{moment.astimezone():%d.%m.%Y %H:%M %Z}" if moment else "-"
+
+
+def _key_view(row: dict[str, Any]) -> dict[str, Any]:
+    """Строка списка ключей в том виде, в каком её видит страница.
+
+    Поля перечислены поимённо, а не отдаётся строка базы целиком, потому что в
+    строке лежит key_hash. Человеку он бесполезен, а на странице это лишний
+    показ содержимого базы; явный список делает его отсутствие свойством кода,
+    а не обещанием шаблона: чтобы хеш попал в разметку, его придётся дописать
+    сюда руками.
+    """
+    expires_at = from_db_time(row["expires_at"])
+    if row["revoked_at"]:
+        state, tone = f"отозван {_local_time(row['revoked_at'])}", "bad"
+    elif expires_at is not None and expires_at <= datetime.now(UTC):
+        state, tone = "истёк", "bad"
+    else:
+        state, tone = "действует", "ok"
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "prefix": row["prefix"],
+        "scope": row["scope"],
+        "created_at": _local_time(row["created_at"]),
+        # «Бессрочно», а не прочерк: пустая клетка читается как «не знаем», а
+        # это как раз то, что стоит заметить - такой ключ сам не перестанет
+        # работать никогда.
+        "expires_at": _local_time(row["expires_at"]) if row["expires_at"] else "бессрочно",
+        "last_used_at": (
+            _local_time(row["last_used_at"]) if row["last_used_at"] else "не использовался"
+        ),
+        # Адрес справочный: это адрес соединения, каким его видит сервис, и на
+        # решение о доступе он не влияет.
+        "last_used_ip": row["last_used_ip"] or "",
+        "state": state,
+        "tone": tone,
+        "revocable": not row["revoked_at"],
+    }
+
+
+async def _integrations_page(
+    request: Request,
+    session: dict,
+    issued: tuple[int, str] | None = None,
+    error: str | None = None,
+    status_code: int = 200,
+) -> Response:
+    """Страница «Интеграции»: список ключей, а к нему - показ значения и отказы."""
+    context: dict[str, Any] = {
+        "token_header": auth.TOKEN_HEADER,
+        # Пустой SPOOL_API_TOKEN - режим без авторизации: колонка «действует»
+        # говорит про сам ключ, а сервис при этом пускает вообще всех. Об этом
+        # надо сказать вслух, иначе список читается как «доступ ограничен».
+        "api_token_set": bool(settings.api_token),
+    }
+    try:
+        async with connect() as conn:
+            rows = await repository.list_integration_keys(conn)
+    except aiosqlite.OperationalError as exc:
+        if auth.MISSING_KEYS_TABLE_ERROR not in str(exc):
+            raise
+        # Сервис обновили, а миграцию 005 не накатили. Пятисотка была бы здесь
+        # молчанием: из неё не следует, что чинится это одной командой. Форму
+        # выпуска страница в таком состоянии не показывает - выпускать некуда.
+        return _page(
+            request,
+            "integrations.html",
+            session,
+            status_code=503,
+            keys=None,
+            issued=None,
+            error=None,
+            **context,
+        )
+    keys = [_key_view(row) for row in rows]
+    shown = None
+    if issued is not None:
+        key_id, value = issued
+        shown = {"value": value, "key": next((k for k in keys if k["id"] == key_id), None)}
+    return _page(
+        request,
+        "integrations.html",
+        session,
+        status_code=status_code,
+        keys=keys,
+        issued=shown,
+        error=error,
+        **context,
+    )
+
+
+@router.get("/integrations")
+async def integrations_page(request: Request) -> Response:
+    session = await _current_session(request)
+    if not session:
+        return _login_redirect()
+    return await _integrations_page(request, session, issued=_take_issued_value(session))
+
+
+@router.post("/integrations/issue")
+async def issue_integration_key(
+    request: Request,
+    name: str = Form(""),
+    expires_days: str = Form(""),
+    csrf_token: str = Form(""),
+) -> Response:
+    """Выпускает ключ и уводит на страницу, где значение показывается один раз."""
+    session = await _current_session(request)
+    if not session:
+        return _login_redirect()
+    if not admin_session.csrf_ok(session, csrf_token):
+        return HTMLResponse("CSRF-токен не совпал, обновите страницу", status_code=403)
+
+    name = name.strip()
+    if not name:
+        return await _integrations_page(
+            request,
+            session,
+            error="Имя ключа пустое: по нему потом узнают, чей это ключ.",
+            status_code=400,
+        )
+    # Срок разбираем сами, а не объявляем поле числом: на «сто дней» FastAPI
+    # ответил бы заготовкой 422 с английским текстом про валидацию вместо
+    # страницы, на которой видно, что именно введено не так.
+    expires_at = None
+    if expires_days.strip():
+        try:
+            days = int(expires_days)
+        except ValueError:
+            return await _integrations_page(
+                request,
+                session,
+                error="Срок действия задаётся числом дней - или оставьте поле пустым.",
+                status_code=400,
+            )
+        if days < 1:
+            # Ноль и отрицательное дали бы ключ, истёкший в момент выпуска, -
+            # это почти наверняка опечатка, а не желание выпустить мёртвый ключ.
+            return await _integrations_page(
+                request,
+                session,
+                error="Срок действия должен быть положительным числом дней.",
+                status_code=400,
+            )
+        expires_at = datetime.now(UTC) + timedelta(days=days)
+
+    value, row = await auth.issue_key(name, expires_at)
+    # В лог - номер и имя, но не значение: журнал переживает и вкладку, и
+    # страницу, а значение ключа за пределами одного показа существовать не должно.
+    log.info("Панель: выпущен ключ интеграции #%s «%s»", row["id"], row["name"])
+    _remember_issued_value(session, row["id"], value)
+    # 303 на GET, как и у остальных действий панели: обновление страницы после
+    # показа не должно выпускать второй ключ.
+    return RedirectResponse("/admin/integrations", status_code=303)
+
+
+@router.post("/integrations/{key_id}/revoke")
+async def revoke_integration_key(
+    request: Request, key_id: int, csrf_token: str = Form(""), confirm: str = Form("")
+) -> Response:
+    session = await _current_session(request)
+    if not session:
+        return _login_redirect()
+    if not admin_session.csrf_ok(session, csrf_token):
+        return HTMLResponse("CSRF-токен не совпал, обновите страницу", status_code=403)
+    if confirm != "yes":
+        # Подтверждение отдельной галочкой - как у отправки сообщения: отзыв
+        # ломает работающую интеграцию сразу, а обратно ключ не выдаётся, и
+        # промах мимо кнопки здесь дороже лишнего клика.
+        return HTMLResponse("Отзыв не подтверждён", status_code=400)
+
+    rows: list[dict[str, Any]] = []
+    async with connect() as conn:
+        async with transaction(conn):
+            revoked = await repository.revoke_integration_key(conn, key_id)
+        if not revoked:
+            # «Нет такого» и «уже отозван» чинятся по-разному, поэтому и
+            # отвечаем по-разному, а не общим «не вышло».
+            rows = await repository.list_integration_keys(conn)
+    if not revoked:
+        row = next((row for row in rows if row["id"] == key_id), None)
+        if row is None:
+            return HTMLResponse(f"Нет ключа с id {key_id}", status_code=404)
+        return HTMLResponse(
+            f"Ключ #{key_id} уже отозван {_local_time(row['revoked_at'])} - "
+            "обновите страницу",
+            status_code=409,
+        )
+    log.info("Панель: отозван ключ интеграции #%s", key_id)
+    return RedirectResponse("/admin/integrations", status_code=303)

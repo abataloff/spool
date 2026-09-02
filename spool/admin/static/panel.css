@@ -80,3 +80,13 @@ form.inline { display: inline; }
 .center-box { max-width: 320px; margin: 12vh auto; }
 .center-box.wide { max-width: 460px; }
 .search-form { max-width: 460px; }
+
+/* Раздел «Интеграции». */
+.issue-form { max-width: 460px; }
+/* Значение ключа показывается ровно один раз, и его в этот момент копируют или
+   переписывают глазами: покрупнее и с переносом по символам, чтобы 64 знака не
+   уехали за край на узком экране. */
+.key-value { font-size: 1.05rem; word-break: break-all; }
+/* Галочка подтверждения и кнопка отзыва - в одну строку внутри ячейки. */
+form.revoke { display: flex; gap: 0.5rem; align-items: center; white-space: nowrap; }
+form.revoke label { font-size: 0.85rem; color: var(--muted); }
