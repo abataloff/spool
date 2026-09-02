@@ -2,14 +2,14 @@
 {% block title %}Вход - spool{% endblock %}
 {% block header %}{% endblock %}
 {% block content %}
-<div style="max-width: 320px; margin: 12vh auto;">
+<div class="center-box">
   <h1>spool</h1>
-  {% if error %}<div class="notice" style="border-color: var(--bad); color: var(--bad);">{{ error }}</div>{% endif %}
+  {% if error %}<div class="notice bad">{{ error }}</div>{% endif %}
   <form method="post" action="/admin/login">
     <label class="muted" for="password">Пароль панели</label>
     <input type="password" id="password" name="password" autofocus autocomplete="current-password">
     <p><button class="primary" type="submit">Войти</button></p>
   </form>
-  <p class="muted" style="font-size: 0.85rem;">Пароль задаётся в SPOOL_ADMIN_PASSWORD.</p>
+  <p class="muted small">Пароль задаётся в SPOOL_ADMIN_PASSWORD.</p>
 </div>
 {% endblock %}
