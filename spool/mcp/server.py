@@ -16,14 +16,16 @@ from datetime import datetime
 
 from mcp.server.mcpserver import MCPServer
 
-from spool import repository
+from spool import __version__, repository
 from spool.auth import TOKEN_HEADER, check_network_exposure, token_is_valid
 from spool.config import settings
 from spool.db import connect
 
 log = logging.getLogger(__name__)
 
-server = MCPServer("spool")
+# Версия попадает в serverInfo ответа initialize - по живому сервису видно,
+# какой образ крутится, ровно как по version в /health у REST.
+server = MCPServer("spool", version=__version__)
 
 #: Имя потребителя по умолчанию - под ним ведётся отдельный курсор чтения.
 DEFAULT_CONSUMER = "claude"
@@ -151,8 +153,11 @@ class TokenAuthMiddleware:
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http":
-            # lifespan и websocket пропускаем как есть: секрет проверяется у
-            # запросов, а не у служебных событий запуска.
+            # Пропускаем служебные события запуска (lifespan): секрет проверяется
+            # у запросов. Сейчас это безопасно, потому что у приложения ровно
+            # один маршрут - HTTP-эндпоинт /mcp, websocket-роутов транспорт не
+            # заводит. Если он их когда-нибудь заведёт, эту ветку надо
+            # пересмотреть первой: иначе авторизацию обойдут подключением по ws.
             await self.app(scope, receive, send)
             return
 

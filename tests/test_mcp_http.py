@@ -87,6 +87,23 @@ async def test_tools_are_available_with_valid_token(mcp_url):
                 assert not result.is_error
 
 
+async def test_server_reports_its_version(mcp_url):
+    """initialize отдаёт версию сборки - по живому сервису видно, что крутится.
+
+    То же, что version в /health у REST: без него по работающему MCP не понять,
+    какой образ подключён.
+    """
+    from spool import __version__
+
+    async with create_mcp_http_client(headers={"X-Spool-Token": TOKEN}) as http_client:
+        async with streamable_http_client(mcp_url, http_client=http_client) as (read, write):
+            async with ClientSession(read, write) as session:
+                result = await session.initialize()
+
+    assert result.server_info.version == __version__
+    assert result.server_info.version, "версия пустая - в serverInfo её не передали"
+
+
 async def test_open_access_without_token_configured(database_file, monkeypatch):
     """Пустой SPOOL_API_TOKEN - вход без авторизации, как у REST на loopback."""
     await migrate()
