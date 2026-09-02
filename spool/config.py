@@ -31,6 +31,15 @@ class Settings(BaseSettings):
     admin_password: str = ""
     admin_session_hours: int = 24
 
+    # Кому верить в X-Forwarded-For. Пусто - никому: адрес клиента берётся из
+    # сокета, и подделать его нельзя. По этому адресу считается пауза после
+    # серии неверных паролей (spool/admin/throttle.py), поэтому доверие тут -
+    # не мелочь настройки, а вопрос, обходится пауза одной строкой заголовка
+    # или нет. Значение - адреса самих прокси через запятую (`127.0.0.1`,
+    # `172.17.0.1`), а не адреса клиентов; `*` доверяет кому угодно и годится
+    # только там, где до сервиса физически не дойти мимо прокси.
+    trusted_proxies: str = ""
+
     # MCP по сети. Дефолт stdio: локальный запуск ничего не слушает, и включить
     # сетевой вход можно только явно - флагом `--http` или SPOOL_MCP_HTTP=true.
     # Хост по той же причине, что у API, - loopback; в Docker задаётся 0.0.0.0.
@@ -57,6 +66,16 @@ class Settings(BaseSettings):
     outbox_max_attempts: int = 5
 
     log_level: str = "INFO"
+
+    @property
+    def trusted_proxy_addresses(self) -> list[str]:
+        """SPOOL_TRUSTED_PROXIES как список для uvicorn.
+
+        Пустой список означает «не разбирать X-Forwarded-For вовсе»: uvicorn в
+        этом случае запускается без ProxyHeadersMiddleware, и `request.client`
+        остаётся адресом соединения.
+        """
+        return [item.strip() for item in self.trusted_proxies.split(",") if item.strip()]
 
     @property
     def media_root(self) -> Path:
