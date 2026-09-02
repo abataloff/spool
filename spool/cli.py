@@ -245,5 +245,165 @@ def tail(chat_id: int, limit: int = 20) -> None:
     asyncio.run(_run())
 
 
+keys_app = typer.Typer(help="Ключи интеграций: выпуск, список, отзыв.")
+app.add_typer(keys_app, name="keys")
+
+
+def _run_keys_command(action) -> None:
+    """Крутит корутину команды keys и переводит отсутствие таблицы в внятный отказ.
+
+    Без этого `spool keys` на базе без миграции 005 отвечал бы трейсбеком
+    `no such table`, из которого не следует, что делать.
+    """
+    import aiosqlite
+
+    try:
+        asyncio.run(action())
+    except aiosqlite.OperationalError as exc:
+        if "no such table: integration_keys" not in str(exc):
+            raise
+        typer.echo(
+            "В базе нет таблицы integration_keys: миграции не накачены. "
+            "Выполните `spool migrate`.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
+
+
+def _format_key_time(value: str | None) -> str:
+    """Время из базы в вид для чтения глазами. Год нужен: сроки бывают дальние."""
+    from spool.db import from_db_time
+
+    moment = from_db_time(value)
+    return f"{moment:%d.%m.%Y %H:%M}" if moment else "-"
+
+
+def _key_state(row: dict) -> str:
+    """Одна колонка на весь жизненный цикл ключа: почему он работает или нет."""
+    from datetime import UTC, datetime
+
+    from spool.db import from_db_time
+
+    if row["revoked_at"]:
+        return f"отозван {_format_key_time(row['revoked_at'])}"
+    expires_at = from_db_time(row["expires_at"])
+    if expires_at is None:
+        return "действует бессрочно"
+    if expires_at <= datetime.now(UTC):
+        return f"истёк {_format_key_time(row['expires_at'])}"
+    return f"действует до {_format_key_time(row['expires_at'])}"
+
+
+@keys_app.command("list")
+def keys_list() -> None:
+    """Показать ключи интеграций - вместе с отозванными и истёкшими.
+
+    Отозванные не прячем: «отозван тогда-то» - это и есть ответ на вопрос,
+    почему интеграция перестала ходить.
+    """
+    from spool import repository
+    from spool.db import connect
+
+    async def _run() -> None:
+        async with connect() as conn:
+            await _check_schema(conn)
+            rows = await repository.list_integration_keys(conn)
+        if not rows:
+            typer.echo("Ключей нет. Выпустить: spool keys add <имя>")
+            return
+        for row in rows:
+            used = (
+                f"{_format_key_time(row['last_used_at'])} с {row['last_used_ip'] or '?'}"
+                if row["last_used_at"]
+                else "не использовался"
+            )
+            typer.echo(
+                f"#{row['id']:<4} {row['prefix']}...  {row['scope']:<5}  "
+                f"{_key_state(row):<29}  {used:<28}  {row['name']}"
+            )
+
+    _run_keys_command(_run)
+
+
+@keys_app.command("add")
+def keys_add(
+    name: str = typer.Argument(..., help="Чей это ключ: «Claude Code на ноутбуке»."),
+    expires_days: int = typer.Option(
+        None, "--expires-days", help="Срок действия в днях. Без него ключ бессрочный."
+    ),
+) -> None:
+    """Выпустить ключ. Значение печатается один раз - в базе только хеш."""
+    from datetime import UTC, datetime, timedelta
+
+    from spool.auth import TOKEN_HEADER, issue_key
+    from spool.db import connect
+
+    if not name.strip():
+        typer.echo("Имя ключа пустое: по нему потом узнают, чей это ключ.", err=True)
+        raise typer.Exit(code=1)
+    if expires_days is not None and expires_days < 1:
+        # Ноль и отрицательное дали бы ключ, истёкший в момент выпуска, - это
+        # почти наверняка опечатка, а не желание выпустить мёртвый ключ.
+        typer.echo("--expires-days должен быть положительным числом дней.", err=True)
+        raise typer.Exit(code=1)
+
+    expires_at = (
+        datetime.now(UTC) + timedelta(days=expires_days) if expires_days is not None else None
+    )
+
+    async def _run() -> None:
+        async with connect() as conn:
+            await _check_schema(conn)
+        value, row = await issue_key(name.strip(), expires_at)
+        typer.echo(f"Ключ #{row['id']} «{row['name']}» выпущен, {_key_state(row)}.")
+        typer.echo("")
+        typer.echo(f"    {value}")
+        typer.echo("")
+        typer.echo(
+            "Сохраните значение сейчас: в базе лежит только его хеш, показать "
+            "второй раз неоткуда. Потерянный ключ не восстанавливают, а отзывают "
+            "и выпускают заново."
+        )
+        typer.echo(f"Передавать в заголовке {TOKEN_HEADER}.")
+
+    _run_keys_command(_run)
+
+
+@keys_app.command("revoke")
+def keys_revoke(
+    key_id: int = typer.Argument(..., help="Номер ключа из `spool keys list`."),
+) -> None:
+    """Отозвать ключ. Действует сразу, перезапускать сервис не нужно."""
+    from spool import repository
+    from spool.db import connect, transaction
+
+    async def _run() -> None:
+        async with connect() as conn:
+            await _check_schema(conn)
+            async with transaction(conn):
+                revoked = await repository.revoke_integration_key(conn, key_id)
+            if revoked:
+                typer.echo(
+                    f"Ключ #{key_id} отозван: он перестаёт работать сразу, "
+                    "перезапускать сервис не нужно."
+                )
+                return
+            # Отказ объясняем по-разному: «нет такого» и «уже отозван» чинятся
+            # по-разному, а из общего «не вышло» непонятно, что делать дальше.
+            existing = {row["id"]: row for row in await repository.list_integration_keys(conn)}
+        row = existing.get(key_id)
+        if row is None:
+            typer.echo(f"Ключа #{key_id} нет. Посмотреть выпущенные: spool keys list", err=True)
+        else:
+            typer.echo(
+                f"Ключ #{key_id} «{row['name']}» уже отозван "
+                f"{_format_key_time(row['revoked_at'])}.",
+                err=True,
+            )
+        raise typer.Exit(code=1)
+
+    _run_keys_command(_run)
+
+
 if __name__ == "__main__":
     app()

@@ -5,17 +5,26 @@
 - это дыра, которую замечают не сразу. Здесь же держится и запрет на небезопасную
 комбинацию «слушаем не loopback, а токена нет».
 
-Источник ключей пока один - SPOOL_API_TOKEN из конфига. Когда появятся ключи
-интеграций в базе (имя, хеш, срок, отзыв, область действия), менять придётся
-только эти функции, а вызывающая сторона останется прежней - ради этого
-проверка объявлена асинхронной, хотя сравнение строки в этом не нуждается.
+Источников секрета два. Первый - ключи интеграций из базы: у каждой интеграции
+свой ключ с именем, сроком и возможностью отзыва. Второй - SPOOL_API_TOKEN из
+конфига; он остаётся рабочим и убирать его нельзя, пока все не переехали на
+ключи: обновление сервиса не имеет права отключить работающие интеграции.
+
+Ради обращения к базе проверка и объявлена асинхронной - вызывающая сторона от
+появления ключей не изменилась.
 """
 
 import hashlib
 import logging
 import secrets
+import time
+from datetime import datetime
 
+import aiosqlite
+
+from spool import repository
 from spool.config import settings
+from spool.db import connect, transaction
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +38,40 @@ TOKEN_HEADER = "X-Spool-Token"
 # URL и иногда переносят в конфиги). Обе однозначно означают loopback, поэтому
 # принять лишнюю форму безопасно, а отвергнуть - ложное срабатывание.
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+
+#: Сколько байтов случайности в ключе интеграции. 32 байта - 64 hex-символа:
+#: перебрать нельзя, а в заголовок и в конфиг клиента влезает без переносов.
+KEY_RANDOM_BYTES = 32
+
+#: Сколько первых символов ключа хранится в базе открыто. По ним человек
+#: узнаёт ключ в списке, а подобрать по ним остальное невозможно.
+KEY_PREFIX_LENGTH = 8
+
+#: Не чаще раза в столько секунд отмечается использование одного ключа.
+#: Минута выбрана как компромисс: «когда последний раз ходили» с такой
+#: точностью отвечает на вопрос «жива ли интеграция», а поток запросов при
+#: этом не превращается в поток записей.
+USE_MARK_INTERVAL = 60.0
+
+#: Когда в этом процессе последний раз отмечалось использование ключа:
+#: id ключа -> time.monotonic(). Держим в памяти, а не проверяем условие в SQL,
+#: потому что даже UPDATE, не изменивший ни одной строки, берёт в SQLite
+#: глобальную блокировку записи (BEGIN IMMEDIATE), которой ждут коллектор и
+#: воркеры, - а проверка ключа идёт на каждом запросе к REST и MCP.
+#:
+#: Словарь растёт по числу ключей, а не запросов, и живёт до перезапуска.
+#: Счёт ведётся по monotonic: перевод системных часов назад не должен
+#: открывать окно для лишних записей.
+#:
+#: Своя копия у каждого процесса - api, mcp и панель считают независимо.
+#: В худшем случае это несколько записей в минуту вместо одной; ради общего
+#: счётчика городить межпроцессную синхронизацию вокруг отметки времени,
+#: которую читает человек глазами, не стоит.
+_use_marked_at: dict[int, float] = {}
+
+#: Про отсутствующую таблицу предупреждаем один раз за процесс: проверка идёт
+#: на каждом запросе, и без этого лог утонул бы в повторах.
+_missing_table_reported = False
 
 
 def token_required() -> bool:
@@ -68,9 +111,121 @@ def constant_time_equals(left: str, right: str) -> bool:
     return secrets.compare_digest(left_digest, right_digest)
 
 
-async def token_is_valid(provided: str | None) -> bool:
-    """Проверяет секрет из заголовка. При пустом SPOOL_API_TOKEN пускает всех."""
+def generate_key() -> str:
+    """Новое значение ключа интеграции.
+
+    token_hex, а не token_urlsafe: ключ едет в HTTP-заголовке, а там на проводе
+    байты, и клиенты расходятся в том, что готовы кодировать (см.
+    check_token_is_transferable). Шестнадцатеричная строка - это ASCII без
+    пробелов и без спецсимволов, так что вопрос «а передаётся ли такой ключ»
+    снимается на этапе генерации, а не отлавливается проверками на старте.
+    """
+    return secrets.token_hex(KEY_RANDOM_BYTES)
+
+
+def hash_key(value: str) -> str:
+    """Хеш значения ключа. В базе лежит только он.
+
+    Соль не нужна: ключ - 32 случайных байта, словарной атаки к нему не бывает.
+    bcrypt/argon2 здесь были бы вредны - хеш считается на каждом запросе, а
+    стойкость к перебору даёт длина ключа, а не цена хеширования.
+
+    surrogatepass - по той же причине, что и в constant_time_equals: значение
+    приходит из заголовка или из аргумента командной строки, и на негодном
+    входе проверка обязана ответить отказом, а не UnicodeEncodeError.
+    """
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+async def issue_key(
+    name: str, expires_at: datetime | None = None, scope: str = "write"
+) -> tuple[str, dict]:
+    """Выпускает ключ: возвращает (значение, строка из базы).
+
+    Единственное место, где рождается значение ключа, - поэтому и генерация, и
+    хеширование, и запись собраны здесь, а не у вызывающих. Значение возвращается
+    ровно один раз: в базе только хеш, и второй раз его взять неоткуда.
+    """
+    value = generate_key()
+    async with connect() as conn:
+        async with transaction(conn):
+            row = await repository.create_integration_key(
+                conn,
+                name=name,
+                key_hash=hash_key(value),
+                prefix=value[:KEY_PREFIX_LENGTH],
+                scope=scope,
+                expires_at=expires_at,
+            )
+    return value, row
+
+
+def _should_mark_use(key_id: int) -> bool:
+    """Пора ли отмечать использование ключа. Подробности - у _use_marked_at."""
+    now = time.monotonic()
+    marked_at = _use_marked_at.get(key_id)
+    if marked_at is not None and now - marked_at < USE_MARK_INTERVAL:
+        return False
+    _use_marked_at[key_id] = now
+    return True
+
+
+async def _integration_key_is_valid(provided: str, remote_addr: str | None) -> bool:
+    """Ищет действующий ключ в базе и отмечает его использование.
+
+    В базу ходим на каждом запросе, ничего не кешируя: иначе отозванный ключ
+    продолжал бы работать до перезапуска, а отзыв нужен именно тогда, когда
+    ждать перезапуска нельзя.
+    """
+    key_hash = hash_key(provided)
+    try:
+        async with connect() as conn:
+            key = await repository.get_live_integration_key(conn, key_hash)
+            # Сверка хешей за постоянное время, хотя строку уже нашёл SQL.
+            # Правило проекта - секреты сверяются только так, и здесь оно
+            # страхует от того, что сравнение в SQL однажды станет нестрогим
+            # (другая collation, приведение типов, выборка по префиксу).
+            if key is None or not constant_time_equals(key_hash, key["key_hash"]):
+                return False
+            if _should_mark_use(key["id"]):
+                async with transaction(conn):
+                    await repository.mark_integration_key_used(conn, key["id"], remote_addr)
+    except aiosqlite.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        # Новый код на базе без миграции 005. Отказать здесь значило бы
+        # отключить работающие интеграции обновлением сервиса - ровно то, чего
+        # мы обещали не делать, - поэтому уходим на SPOOL_API_TOKEN и говорим,
+        # что чинить. Про остальные ошибки базы молчать нельзя: они означают
+        # не «ключей ещё нет», а поломку, и её надо видеть.
+        global _missing_table_reported
+        if not _missing_table_reported:
+            _missing_table_reported = True
+            log.warning(
+                "Нет таблицы integration_keys: ключи интеграций не работают, "
+                "доступ идёт только по SPOOL_API_TOKEN. Выполните `spool migrate`."
+            )
+        return False
+    return True
+
+
+async def token_is_valid(provided: str | None, remote_addr: str | None = None) -> bool:
+    """Проверяет секрет из заголовка. При пустом SPOOL_API_TOKEN пускает всех.
+
+    Порядок: сначала ключ интеграции из базы, потом SPOOL_API_TOKEN из конфига.
+    Ключ первым, потому что он и должен вытеснить конфиговый токен; конфиговый
+    остаётся запасным путём на время переезда.
+
+    remote_addr нужен только для отметки использования: по нему в списке ключей
+    видно, откуда ходит интеграция, - без адреса запись «ключ жив» отвечает
+    лишь на половину вопроса.
+    """
     expected = settings.api_token
+    # Ключ проверяется даже при пустом SPOOL_API_TOKEN, когда пускают всех:
+    # интеграция, пришедшая со своим ключом, должна отметиться в списке
+    # использованных, а не раствориться в анонимном потоке.
+    if provided and await _integration_key_is_valid(provided, remote_addr):
+        return True
     if not expected:
         return True
     if not provided:

@@ -173,7 +173,13 @@ class TokenAuthMiddleware:
                 provided = value.decode("latin-1")
                 break
 
-        if not await token_is_valid(provided):
+        # Адрес клиента - для отметки использования ключа (last_used_ip).
+        # В scope он лежит парой (хост, порт) и отсутствует у транспортов без
+        # сокета, поэтому разбираем его с оглядкой.
+        client = scope.get("client")
+        remote_addr = client[0] if client else None
+
+        if not await token_is_valid(provided, remote_addr):
             log.warning("MCP: отказ, неверный или отсутствующий %s", TOKEN_HEADER)
             await _send_unauthorized(send)
             return

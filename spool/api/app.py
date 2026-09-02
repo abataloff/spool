@@ -5,7 +5,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -19,10 +19,18 @@ from spool.media.serve import MediaUnavailableError, resolve_media_file
 
 logger = logging.getLogger(__name__)
 
-async def require_token(x_spool_token: str | None = Header(default=None)) -> None:
+async def require_token(
+    request: Request, x_spool_token: str | None = Header(default=None)
+) -> None:
     # Сама проверка живёт в spool.auth: то же правило применяет MCP по сети,
     # и разъехаться они не должны.
-    if not await token_is_valid(x_spool_token):
+    #
+    # Адрес клиента передаём туда же: по ключу интеграции он записывается в
+    # last_used_ip, и в списке ключей видно не только «ходят», но и откуда.
+    # request.client бывает None (например, при вызове через ASGI без
+    # транспорта), поэтому берём его аккуратно.
+    remote_addr = request.client.host if request.client else None
+    if not await token_is_valid(x_spool_token, remote_addr):
         raise HTTPException(status_code=401, detail="Неверный или отсутствующий X-Spool-Token")
 
 

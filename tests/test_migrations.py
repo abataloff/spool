@@ -155,6 +155,87 @@ async def test_media_migration_on_database_with_history_keeps_data(
         ) == 1
 
 
+async def test_integration_keys_migration_on_populated_database_keeps_data(
+    database_file, tmp_path, monkeypatch
+):
+    """005 накатывается на заполненную базу и ничего не теряет.
+
+    Боевой сценарий тот же, что у 003: архив уже год как наполняется, в панель
+    кто-то вошёл, - и обновление сервиса не имеет права ни потерять сообщения,
+    ни выкинуть человека из панели, ни оставить поиск без индекса.
+    """
+    all_migrations = migrate_module.MIGRATIONS_DIR
+    before_keys = tmp_path / "migrations_before_keys"
+    before_keys.mkdir()
+    for name in migration_files():
+        if name.startswith("005_"):
+            continue
+        shutil.copy(all_migrations / name, before_keys)
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", before_keys)
+
+    await migrate()
+    async with connect() as conn:
+        await seed_rows(conn)
+        await conn.execute(
+            "INSERT INTO admin_sessions (token_hash, csrf_token, expires_at)"
+            " VALUES ('hash-1', 'csrf-1', '2099-01-01 00:00:00')"
+        )
+
+    # См. комментарий в тесте выше: именно setattr, а не monkeypatch.undo().
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", all_migrations)
+    await migrate()
+
+    async with connect() as conn:
+        assert await scalar(
+            conn,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'"
+            " AND name = 'integration_keys'",
+        ) == 1, "005 не применилась"
+        assert await scalar(conn, "SELECT COUNT(*) FROM integration_keys") == 0
+        assert await scalar(conn, "SELECT COUNT(*) FROM messages") == 1
+        assert await scalar(conn, "SELECT text FROM messages") == "сообщение до миграции"
+        assert await scalar(conn, "SELECT text FROM outbox") == "ещё не ушло"
+        # Сессия панели пережила накат: иначе обновление сервиса выкидывало бы
+        # человека из панели, а причину он искал бы в своём браузере.
+        assert await scalar(conn, "SELECT COUNT(*) FROM admin_sessions") == 1
+        assert await scalar(
+            conn, "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'сообщение'"
+        ) == 1
+
+        # Схема после наката рабочая: ключ и пишется, и читается.
+        await conn.execute(
+            "INSERT INTO integration_keys (name, key_hash, prefix)"
+            " VALUES ('после миграции', 'hash-key-1', 'hash-key')"
+        )
+        assert await scalar(conn, "SELECT scope FROM integration_keys") == "write"
+        assert await scalar(conn, "SELECT created_at FROM integration_keys") is not None
+
+
+async def test_integration_keys_scope_check_rejects_unknown_scope(migrated):
+    """CHECK на область - защита от опечатки, которая иначе выдала бы ключу
+    права, которых нет ни у read, ни у write."""
+    async with connect() as conn:
+        with pytest.raises(aiosqlite.IntegrityError):
+            await conn.execute(
+                "INSERT INTO integration_keys (name, key_hash, prefix, scope)"
+                " VALUES ('ключ', 'hash-1', 'hash-1', 'admin')"
+            )
+
+
+async def test_integration_key_hash_is_unique(migrated):
+    """Один хеш - один ключ: иначе отзыв одной строки оставлял бы вторую живой."""
+    async with connect() as conn:
+        await conn.execute(
+            "INSERT INTO integration_keys (name, key_hash, prefix)"
+            " VALUES ('первый', 'hash-1', 'hash-1')"
+        )
+        with pytest.raises(aiosqlite.IntegrityError):
+            await conn.execute(
+                "INSERT INTO integration_keys (name, key_hash, prefix)"
+                " VALUES ('второй', 'hash-1', 'hash-1')"
+            )
+
+
 async def test_media_files_status_check_rejects_unknown_status(migrated):
     """CHECK на статус - последняя защита от опечатки, которая спрячет файл из очереди."""
     async with connect() as conn:
