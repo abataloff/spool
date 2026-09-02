@@ -98,11 +98,22 @@ ADMIN_CSP = "; ".join(
         # нужно, перечислено ниже поимённо, и новый источник придётся дописать
         # сюда осознанно, а не получить по умолчанию.
         "default-src 'none'",
+        # 'self' - не «безопасный origin»: по /admin/media/N/file панель отдаёт
+        # файлы, присланные посторонними, и для браузера это тот же origin.
+        # Скрипт во вложении не выполняется не из-за этой строки, а из-за связки
+        # SAFE_MEDIA_TYPES (spool/media/serve.py) с nosniff ниже: незнакомый тип
+        # вырождается в application/octet-stream, а под nosniff браузер такой
+        # файл скриптом не считает. Появление в том списке text/javascript или
+        # image/svg+xml обнуляет эту директиву целиком - см. тест
+        # test_the_media_whitelist_has_nothing_executable_in_it.
         "script-src 'self'",
         "style-src 'self'",
-        # Картинок в панели нет, но браузер сам просит /favicon.ico; запрет дал
-        # бы ошибку в консоли на ровном месте.
-        "img-src 'self'",
+        # img-src не задан намеренно: картинок в панели нет ни одной, и
+        # /favicon.ico - единственное, что браузер попросил бы сам. Прежнее
+        # 'self' заводилось ради него, но фавиконки в сервисе нет, так что
+        # ошибка в консоли была одна и та же (404 вместо нарушения политики), а
+        # директива читалась как «картинки зачем-то разрешены». Пусть отработает
+        # default-src 'none'.
         # Единственный запрос из скрипта - обновление блока статуса с
         # /admin/status-cards.
         "connect-src 'self'",
@@ -155,7 +166,15 @@ async def static_file(name: str) -> Response:
     media_type = STATIC_FILES.get(name)
     if media_type is None:
         return HTMLResponse("Нет такого файла", status_code=404)
-    return FileResponse(STATIC_DIR / name, media_type=media_type)
+    return FileResponse(
+        STATIC_DIR / name,
+        media_type=media_type,
+        # Год и immutable, потому что ссылки в base.html разведены версией
+        # сервиса (`?v=`): содержимое конкретного URL уже не меняется. Без этого
+        # FileResponse ставит только etag и last-modified, и браузер шёл за 304
+        # на каждый переход по панели - два условных запроса на страницу.
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 
 @router.get("/login")

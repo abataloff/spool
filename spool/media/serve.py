@@ -23,6 +23,14 @@ logger = logging.getLogger(__name__)
 # скрипты в origin сервиса. SVG выглядит обычной картинкой, но это XML со
 # скриптами внутри, и его любят использовать ровно для такой подмены - не
 # добавляйте его к остальным image/*.
+#
+# На этом же списке стоит Content-Security-Policy панели (ADMIN_CSP в
+# spool/admin/routes.py). Там script-src 'self', а /admin/media/N/file - это
+# свой origin, так что политика такой <script src> пропускает; не выполняется
+# он только потому, что незнакомый тип вырождается здесь в
+# application/octet-stream, а X-Content-Type-Options: nosniff запрещает
+# браузеру догадываться. Добавить сюда text/javascript или image/svg+xml -
+# значит молча отменить защиту панели, а не расширить список форматов.
 SAFE_MEDIA_TYPES = frozenset(
     {
         "image/jpeg",
