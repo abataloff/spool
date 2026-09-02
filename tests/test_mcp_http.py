@@ -14,7 +14,7 @@ import uvicorn
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
-from spool.auth import check_network_exposure
+from spool.auth import check_network_exposure, check_token_is_transferable
 from spool.config import settings
 from spool.mcp.server import build_http_app
 from spool.migrate import migrate
@@ -142,6 +142,84 @@ def test_network_exposure_on_loopback_is_allowed(monkeypatch):
 def test_network_exposure_with_token_is_allowed(monkeypatch):
     monkeypatch.setattr(settings, "api_token", TOKEN)
     check_network_exposure("0.0.0.0", "MCP", "SPOOL_MCP_HOST")
+
+
+async def test_latin1_token_works_over_http(database_file, monkeypatch):
+    """«é» представим в latin-1 и через заголовок проходит - сервис обязан и
+    стартовать с таким токеном, и пускать по нему.
+
+    Значение шлём байтами latin-1: так кодируют заголовки http.client и
+    requests, а httpx не-ASCII строку отказывается кодировать сам.
+    """
+    await migrate()
+    token = "sécret-9f2c"
+    monkeypatch.setattr(settings, "api_token", token)
+
+    port = free_port()
+    config = uvicorn.Config(
+        build_http_app("/mcp"), host="127.0.0.1", port=port, log_level="warning"
+    )
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.02)
+    try:
+        url = f"http://127.0.0.1:{port}/mcp"
+        allowed = await post_raw(url, {b"X-Spool-Token": token.encode("latin-1")})
+        rejected = await post_raw(url, {})
+    finally:
+        server.should_exit = True
+        await task
+
+    assert allowed.status_code != 401
+    assert rejected.status_code == 401
+
+
+def test_non_latin1_token_refuses_start(monkeypatch):
+    """Гарантия из issue #22: токен с кириллицей не передать в HTTP-заголовке,
+    сервис с ним молча отвечал бы 401 всем - обязан упасть на старте."""
+    monkeypatch.setattr(settings, "api_token", "секрет-9f2c")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        check_token_is_transferable()
+
+    # Текст обязан объяснить и причину, и способ починки.
+    assert "SPOOL_API_TOKEN" in str(excinfo.value)
+    assert "openssl rand -hex 32" in str(excinfo.value)
+
+
+def test_transferable_tokens_are_allowed(monkeypatch):
+    """ASCII и latin-1 («é») через заголовок проходят - старт разрешён."""
+    monkeypatch.setattr(settings, "api_token", TOKEN)
+    check_token_is_transferable()
+    monkeypatch.setattr(settings, "api_token", "sécret-9f2c")
+    check_token_is_transferable()
+
+
+def test_empty_token_passes_transferability_check(monkeypatch):
+    """Пустой токен - режим без авторизации; законен ли он, решает
+    check_network_exposure, а не эта проверка."""
+    monkeypatch.setattr(settings, "api_token", "")
+    check_token_is_transferable()
+
+
+def test_cli_http_refuses_non_latin1_token(monkeypatch):
+    """Отказ доходит до человека внятным текстом с кодом 1, без трейсбека."""
+    from typer.testing import CliRunner
+
+    from spool import cli as cli_module
+
+    monkeypatch.setattr(settings, "api_token", "секрет-9f2c")
+    monkeypatch.setattr(settings, "mcp_host", "127.0.0.1")
+    # Проверка обязана сработать раньше запуска сервера, но при её пропаже тест
+    # должен упасть, а не повиснуть на вечно слушающем uvicorn - глушим запуск.
+    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: None)
+
+    result = CliRunner().invoke(cli_module.app, ["mcp", "--http"])
+
+    assert result.exit_code == 1
+    assert "SPOOL_API_TOKEN" in result.output
+    assert "Traceback" not in result.output
 
 
 def test_cli_defaults_to_stdio(monkeypatch):

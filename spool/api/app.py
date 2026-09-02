@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from spool import __version__, repository
 from spool.admin.routes import SECURITY_HEADERS
 from spool.admin.routes import router as admin_router
-from spool.auth import check_network_exposure, token_is_valid
+from spool.auth import check_network_exposure, check_token_is_transferable, token_is_valid
 from spool.config import settings
 from spool.db import connect
 from spool.media.serve import MediaUnavailableError, resolve_media_file
@@ -32,6 +32,7 @@ async def lifespan(app: FastAPI):
     # имени бота, поэтому небезопасную комбинацию «без токена и не на loopback»
     # запрещаем прямо на старте, а не ждём, пока открытый порт кто-то найдёт.
     check_network_exposure(settings.api_host, "API", "SPOOL_API_HOST")
+    check_token_is_transferable()
     # Пула больше нет, прогревать нечего. Вместо этого проверяем на старте, что
     # база доступна и миграции накачены - иначе первое же обращение упало бы с
     # невнятной ошибкой про отсутствующую таблицу.
