@@ -11,6 +11,7 @@
 проверка объявлена асинхронной, хотя сравнение строки в этом не нуждается.
 """
 
+import hashlib
 import logging
 import secrets
 
@@ -35,6 +36,25 @@ def token_required() -> bool:
     return bool(settings.api_token)
 
 
+def constant_time_equals(left: str, right: str) -> bool:
+    """Сравнение секретов за постоянное время, безопасное для любых строк.
+
+    compare_digest, а не ==: обычное сравнение строк выходит на первом
+    несовпавшем символе, и по времени ответа секрет подбирается посимвольно.
+
+    Сравниваем хеши байтов, а не сами строки: compare_digest для str требует
+    ASCII и на не-ASCII бросает TypeError. Заголовок присылает кто угодно, так
+    что этот TypeError превращал бы «неверный секрет» в 500 - вместо отказа
+    посторонний получал бы сбой сервиса. Хуже того, не-ASCII символ в самом
+    SPOOL_API_TOKEN закрывал бы доступ вообще всем: в 500 падала бы и проверка
+    верного токена. Хеширование заодно уравнивает длину, так что по времени не
+    утекает и она.
+    """
+    left_digest = hashlib.sha256(left.encode("utf-8", "surrogatepass")).digest()
+    right_digest = hashlib.sha256(right.encode("utf-8", "surrogatepass")).digest()
+    return secrets.compare_digest(left_digest, right_digest)
+
+
 async def token_is_valid(provided: str | None) -> bool:
     """Проверяет секрет из заголовка. При пустом SPOOL_API_TOKEN пускает всех."""
     expected = settings.api_token
@@ -42,9 +62,7 @@ async def token_is_valid(provided: str | None) -> bool:
         return True
     if not provided:
         return False
-    # compare_digest, а не ==: обычное сравнение строк выходит на первом
-    # несовпавшем символе, и по времени ответа секрет подбирается посимвольно.
-    return secrets.compare_digest(provided, expected)
+    return constant_time_equals(provided, expected)
 
 
 def check_network_exposure(host: str, service: str, host_env: str) -> None:

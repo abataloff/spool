@@ -189,3 +189,18 @@ def test_cli_stdio_flag_overrides_config(monkeypatch):
     result = CliRunner().invoke(cli_module.app, ["mcp", "--stdio"])
     assert result.exit_code == 0, result.output
     assert calls == ["stdio"]
+
+
+async def test_non_ascii_token_is_refused_not_crashed(mcp_url):
+    """Не-ASCII в X-Spool-Token - 401, а не 500.
+
+    secrets.compare_digest для строк требует ASCII и на не-ASCII бросает
+    TypeError. Заголовок присылает кто угодно, поэтому без хеширования байтов
+    посторонний получал бы пятисотку вместо отказа - и заодно узнавал бы, что
+    сравнение секретов сломалось.
+    """
+    # Значение задаём байтами: строку с не-ASCII httpx не пропустит на
+    # кодировании, а на проводе заголовок и есть байты - сервер декодирует их
+    # latin-1, и до сравнения секретов доезжает строка с не-ASCII символом.
+    response = await post_raw(mcp_url, {"X-Spool-Token": "café-wrong".encode("latin-1")})
+    assert response.status_code == 401
