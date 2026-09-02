@@ -204,9 +204,33 @@ docker login ghcr.io -u <github-username>   # пароль - PAT со scope read
 
 ## Подключение к Claude Code
 
+На той же машине, где лежит база, - через stdio:
+
 ```bash
 claude mcp add spool -- spool mcp
 ```
+
+С другой машины (ноутбук, офис, VPN) - по сети:
+
+```bash
+spool mcp --http                       # на хосте со spool; слушает :8081/mcp
+claude mcp add --transport http spool http://spool.example:8081/mcp \
+  --header "X-Spool-Token: <SPOOL_API_TOKEN>"
+```
+
+Адрес, порт и путь задаются флагами `--host/--port/--path` или переменными
+`SPOOL_MCP_HOST`, `SPOOL_MCP_PORT`, `SPOOL_MCP_PATH`; `SPOOL_MCP_HTTP=true`
+включает сетевой транспорт без флага. Stdio остаётся значением по умолчанию:
+сеть открывается только явным выбором.
+
+По сети MCP требует заголовок `X-Spool-Token` со значением `SPOOL_API_TOKEN` -
+секрет тот же, что у REST, чтобы потребителю не держать два. У stdio
+авторизации нет и не нужно: доступ определяется тем, кто запустил процесс.
+Как и API, сетевой MCP отдаёт всю переписку и умеет отправлять сообщения от
+имени бота, поэтому без токена он стартует только на loopback, а на любом
+другом адресе отказывается запускаться. Наружу, за пределы доверенной сети, -
+только через reverse proxy с TLS: сам сервис HTTPS не терминирует, и токен
+в открытом HTTP уходит по сети как есть.
 
 Инструменты: `list_chats`, `get_messages`, `search_messages`, `send_message`,
 `mark_read`, `get_media_path`. Работают под именем потребителя `claude` - у

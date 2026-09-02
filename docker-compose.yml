@@ -45,6 +45,27 @@ services:
       - ./data:/app/data
     restart: unless-stopped
 
+  # MCP по сети. Нужен только тем, кто подключается с другой машины: локальный
+  # Claude Code запускает `spool mcp` сам через stdio, и этот сервис ему не
+  # требуется. Вход требует X-Spool-Token - тот же SPOOL_API_TOKEN, что у REST.
+  mcp:
+    build: .
+    command: mcp --http
+    env_file: .env
+    environment:
+      SPOOL_DATABASE_PATH: /app/data/spool.db
+      SPOOL_MEDIA_DIR: /app/data/media
+      # Как и у api: внутри контейнера нужен 0.0.0.0, иначе проброс порта не
+      # работает. Наружу порт публикуется только на loopback хоста.
+      SPOOL_MCP_HOST: 0.0.0.0
+    volumes:
+      - ./data:/app/data
+    ports:
+      # Только loopback хоста. Доступ из сети (в том числе через VPN) - через
+      # reverse proxy с TLS; токен обязателен в любом случае.
+      - "127.0.0.1:8081:8081"
+    restart: unless-stopped
+
   api:
     build: .
     command: api
