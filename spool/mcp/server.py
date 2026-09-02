@@ -229,7 +229,20 @@ def run_http(host: str | None = None, port: int | None = None, path: str | None 
     asyncio.run(warn_if_keys_are_ignored())
 
     log.info("MCP слушает http://%s:%s%s", host, port, path)
-    uvicorn.run(build_http_app(path), host=host, port=port, log_level=settings.log_level.lower())
+    # То же правило, что у REST (см. команду api в spool/cli.py): по умолчанию
+    # uvicorn переписывает адрес клиента из X-Forwarded-For, если соединение
+    # пришло с loopback. Здесь этот адрес попадает в last_used_ip ключа, то
+    # есть в журнал использования, - и подделывался бы одной строкой заголовка.
+    # Доверие включается только явным списком прокси.
+    trusted = settings.trusted_proxy_addresses
+    uvicorn.run(
+        build_http_app(path),
+        host=host,
+        port=port,
+        log_level=settings.log_level.lower(),
+        proxy_headers=bool(trusted),
+        forwarded_allow_ips=trusted or None,
+    )
 
 
 def main() -> None:

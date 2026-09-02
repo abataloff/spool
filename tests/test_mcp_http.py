@@ -16,7 +16,7 @@ from mcp.client.streamable_http import create_mcp_http_client, streamable_http_c
 
 from spool.auth import check_network_exposure, check_token_is_transferable
 from spool.config import settings
-from spool.mcp.server import build_http_app
+from spool.mcp.server import build_http_app, run_http
 from spool.migrate import migrate
 
 # Токен только из ASCII: HTTP-заголовки не переносят кириллицу, и клиент
@@ -296,3 +296,40 @@ async def test_non_ascii_token_is_refused_not_crashed(mcp_url):
     # latin-1, и до сравнения секретов доезжает строка с не-ASCII символом.
     response = await post_raw(mcp_url, {"X-Spool-Token": "café-wrong".encode("latin-1")})
     assert response.status_code == 401
+
+
+def test_mcp_does_not_trust_proxy_headers_by_default(monkeypatch):
+    """MCP по сети не разбирает X-Forwarded-For, пока прокси не назван явно.
+
+    uvicorn по умолчанию переписывает адрес клиента из этого заголовка, если
+    соединение пришло с loopback. У MCP этот адрес попадает в журнал
+    использования ключа (last_used_ip), то есть подделывался бы одной строкой.
+    Правило то же, что у REST, - и держаться оно должно так же.
+    """
+    captured = {}
+
+    def fake_run(app, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(settings, "trusted_proxies", "")
+    monkeypatch.setattr("uvicorn.run", fake_run)
+    run_http(host="127.0.0.1", port=1, path="/mcp")
+
+    assert captured["proxy_headers"] is False
+    assert captured["forwarded_allow_ips"] is None
+
+
+def test_mcp_trusts_named_proxies(monkeypatch):
+    """С явно названным прокси заголовок снова разбирается - иначе за nginx
+    в журнал ключа попадал бы адрес самого прокси, одинаковый для всех."""
+    captured = {}
+
+    def fake_run(app, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(settings, "trusted_proxies", "172.17.0.1")
+    monkeypatch.setattr("uvicorn.run", fake_run)
+    run_http(host="127.0.0.1", port=1, path="/mcp")
+
+    assert captured["proxy_headers"] is True
+    assert captured["forwarded_allow_ips"] == ["172.17.0.1"]
