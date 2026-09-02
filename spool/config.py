@@ -25,6 +25,14 @@ class Settings(BaseSettings):
     api_port: int = 8080
     api_token: str = ""
 
+    # MCP по сети. Дефолт stdio: локальный запуск ничего не слушает, и включить
+    # сетевой вход можно только явно - флагом `--http` или SPOOL_MCP_HTTP=true.
+    # Хост по той же причине, что у API, - loopback; в Docker задаётся 0.0.0.0.
+    mcp_http: bool = False
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = 8081
+    mcp_path: str = "/mcp"
+
     poll_timeout: int = 30
 
     # Выкачка вложений. file_id в архиве не вечен, поэтому файлы складываются

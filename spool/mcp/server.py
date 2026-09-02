@@ -2,16 +2,26 @@
 
 Ходит в ту же БД, что и REST. Каждый потребитель представляется своим именем
 (consumer), поэтому непрочитанное у Claude и у автоворкеров не пересекается.
+
+Два транспорта. stdio - для запуска на той же машине, где живёт Claude Code:
+авторизации там нет и не нужно, доступ определяется тем, кто запустил процесс.
+streamable-http - для подключения по сети; вот он без токена работать не имеет
+права, потому что открытый порт равносилен раздаче архива всем, кто до него
+дотянулся.
 """
 
+import logging
 import uuid
 from datetime import datetime
 
 from mcp.server.mcpserver import MCPServer
 
 from spool import repository
+from spool.auth import TOKEN_HEADER, check_network_exposure, token_is_valid
 from spool.config import settings
 from spool.db import connect
+
+log = logging.getLogger(__name__)
 
 server = MCPServer("spool")
 
@@ -126,6 +136,77 @@ async def mark_read(
     async with connect() as conn:
         last_seen = await repository.mark_read(conn, consumer, chat_id, up_to_message_id)
     return {"chat_id": chat_id, "last_seen_message_id": last_seen}
+
+
+class TokenAuthMiddleware:
+    """Проверяет X-Spool-Token у каждого HTTP-запроса к MCP.
+
+    Написан как ASGI-middleware, а не через BaseHTTPMiddleware из Starlette:
+    streamable-http отвечает потоком (SSE), а BaseHTTPMiddleware буферизует
+    ответ и такой поток ломает.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            # lifespan и websocket пропускаем как есть: секрет проверяется у
+            # запросов, а не у служебных событий запуска.
+            await self.app(scope, receive, send)
+            return
+
+        provided = None
+        header_name = TOKEN_HEADER.lower().encode()
+        for name, value in scope.get("headers", []):
+            if name == header_name:
+                provided = value.decode("latin-1")
+                break
+
+        if not await token_is_valid(provided):
+            log.warning("MCP: отказ, неверный или отсутствующий %s", TOKEN_HEADER)
+            await _send_unauthorized(send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+async def _send_unauthorized(send) -> None:
+    body = f"Неверный или отсутствующий {TOKEN_HEADER}".encode()
+    await send({
+        "type": "http.response.start",
+        "status": 401,
+        "headers": [
+            (b"content-type", b"text/plain; charset=utf-8"),
+            (b"content-length", str(len(body)).encode()),
+        ],
+    })
+    await send({"type": "http.response.body", "body": body})
+
+
+def build_http_app(path: str | None = None):
+    """Starlette-приложение MCP с проверкой токена поверх.
+
+    Своё приложение, а не server.run(transport="streamable-http"): туда своё
+    middleware не вставить, а без проверки токена сетевой вход поднимать нельзя.
+    """
+    app = server.streamable_http_app(streamable_http_path=path or settings.mcp_path)
+    app.add_middleware(TokenAuthMiddleware)
+    return app
+
+
+def run_http(host: str | None = None, port: int | None = None, path: str | None = None) -> None:
+    import uvicorn
+
+    host = host or settings.mcp_host
+    port = port or settings.mcp_port
+    path = path or settings.mcp_path
+
+    # То же правило, что у REST: без токена дальше loopback не пускаем.
+    check_network_exposure(host, "MCP", "SPOOL_MCP_HOST")
+
+    log.info("MCP слушает http://%s:%s%s", host, port, path)
+    uvicorn.run(build_http_app(path), host=host, port=port, log_level=settings.log_level.lower())
 
 
 def main() -> None:

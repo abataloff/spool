@@ -1,0 +1,174 @@
+"""MCP по сети: транспорт поднимается, а без токена никого не пускает.
+
+Проверка идёт против настоящего сервера на локальном порту и настоящего
+клиента MCP, а не против внутренностей: сетевой вход интересен ровно тем, как
+он ведёт себя с чужим HTTP-запросом.
+"""
+
+import asyncio
+import socket
+
+import httpx
+import pytest
+import uvicorn
+from mcp.client.session import ClientSession
+from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+
+from spool.auth import check_network_exposure
+from spool.config import settings
+from spool.mcp.server import build_http_app
+from spool.migrate import migrate
+
+# Токен только из ASCII: HTTP-заголовки не переносят кириллицу, и клиент
+# упадёт на кодировании раньше, чем дойдёт до сервера.
+TOKEN = "test-secret-9f2c"
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@pytest.fixture
+async def mcp_url(database_file, monkeypatch):
+    """Поднимает MCP по HTTP на свободном порту и отдаёт его адрес."""
+    await migrate()
+    monkeypatch.setattr(settings, "api_token", TOKEN)
+
+    port = free_port()
+    config = uvicorn.Config(
+        build_http_app("/mcp"), host="127.0.0.1", port=port, log_level="warning"
+    )
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    # Ждём именно флага started, а не паузы: фиксированный sleep либо
+    # притормаживает тест, либо оказывается коротким на загруженной машине.
+    while not server.started:
+        await asyncio.sleep(0.02)
+    try:
+        yield f"http://127.0.0.1:{port}/mcp"
+    finally:
+        server.should_exit = True
+        await task
+
+
+async def post_raw(url: str, headers: dict[str, str]) -> httpx.Response:
+    async with httpx.AsyncClient() as client:
+        return await client.post(
+            url,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers={"Accept": "application/json, text/event-stream", **headers},
+        )
+
+
+async def test_request_without_token_is_rejected(mcp_url):
+    response = await post_raw(mcp_url, {})
+    assert response.status_code == 401
+
+
+async def test_request_with_wrong_token_is_rejected(mcp_url):
+    response = await post_raw(mcp_url, {"X-Spool-Token": "wrong-secret"})
+    assert response.status_code == 401
+
+
+async def test_tools_are_available_with_valid_token(mcp_url):
+    """С верным токеном работает и список инструментов, и вызов."""
+    async with create_mcp_http_client(headers={"X-Spool-Token": TOKEN}) as http_client:
+        async with streamable_http_client(mcp_url, http_client=http_client) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                tools = {tool.name for tool in (await session.list_tools()).tools}
+                assert {"list_chats", "get_messages", "send_message"} <= tools
+
+                # Инструмент должен реально сходить в базу, а не только
+                # значиться в списке: на пустом архиве это пустой ответ.
+                result = await session.call_tool("list_chats", {"unread_only": False})
+                assert not result.is_error
+
+
+async def test_open_access_without_token_configured(database_file, monkeypatch):
+    """Пустой SPOOL_API_TOKEN - вход без авторизации, как у REST на loopback."""
+    await migrate()
+    monkeypatch.setattr(settings, "api_token", "")
+
+    port = free_port()
+    config = uvicorn.Config(
+        build_http_app("/mcp"), host="127.0.0.1", port=port, log_level="warning"
+    )
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.02)
+    try:
+        response = await post_raw(f"http://127.0.0.1:{port}/mcp", {})
+        assert response.status_code != 401
+    finally:
+        server.should_exit = True
+        await task
+
+
+def test_network_exposure_without_token_is_refused(monkeypatch):
+    """Слушать не loopback без токена нельзя - ни MCP, ни REST."""
+    monkeypatch.setattr(settings, "api_token", "")
+    with pytest.raises(RuntimeError) as excinfo:
+        check_network_exposure("0.0.0.0", "MCP", "SPOOL_MCP_HOST")
+    assert "SPOOL_MCP_HOST" in str(excinfo.value)
+
+
+def test_network_exposure_on_loopback_is_allowed(monkeypatch):
+    monkeypatch.setattr(settings, "api_token", "")
+    check_network_exposure("127.0.0.1", "MCP", "SPOOL_MCP_HOST")
+    check_network_exposure("::1", "MCP", "SPOOL_MCP_HOST")
+
+
+def test_network_exposure_with_token_is_allowed(monkeypatch):
+    monkeypatch.setattr(settings, "api_token", TOKEN)
+    check_network_exposure("0.0.0.0", "MCP", "SPOOL_MCP_HOST")
+
+
+def test_cli_defaults_to_stdio(monkeypatch):
+    """Без флага и без SPOOL_MCP_HTTP запускается stdio: сеть только по явному выбору."""
+    from typer.testing import CliRunner
+
+    from spool import cli as cli_module
+
+    calls = []
+    monkeypatch.setattr(settings, "mcp_http", False)
+    monkeypatch.setattr("spool.mcp.server.main", lambda: calls.append("stdio"))
+    monkeypatch.setattr("spool.mcp.server.run_http", lambda **kw: calls.append(("http", kw)))
+
+    result = CliRunner().invoke(cli_module.app, ["mcp"])
+    assert result.exit_code == 0, result.output
+    assert calls == ["stdio"]
+
+
+def test_cli_http_flag_starts_network_transport(monkeypatch):
+    from typer.testing import CliRunner
+
+    from spool import cli as cli_module
+
+    calls = []
+    monkeypatch.setattr(settings, "mcp_http", False)
+    monkeypatch.setattr("spool.mcp.server.main", lambda: calls.append("stdio"))
+    monkeypatch.setattr("spool.mcp.server.run_http", lambda **kw: calls.append(("http", kw)))
+
+    result = CliRunner().invoke(cli_module.app, ["mcp", "--http", "--port", "9123"])
+    assert result.exit_code == 0, result.output
+    assert calls == [("http", {"host": None, "port": 9123, "path": None})]
+
+
+def test_cli_stdio_flag_overrides_config(monkeypatch):
+    """Явный --stdio сильнее SPOOL_MCP_HTTP=true - иначе флаг нечем перебить."""
+    from typer.testing import CliRunner
+
+    from spool import cli as cli_module
+
+    calls = []
+    monkeypatch.setattr(settings, "mcp_http", True)
+    monkeypatch.setattr("spool.mcp.server.main", lambda: calls.append("stdio"))
+    monkeypatch.setattr("spool.mcp.server.run_http", lambda **kw: calls.append(("http", kw)))
+
+    result = CliRunner().invoke(cli_module.app, ["mcp", "--stdio"])
+    assert result.exit_code == 0, result.output
+    assert calls == ["stdio"]

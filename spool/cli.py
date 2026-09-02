@@ -131,11 +131,40 @@ def api() -> None:
 
 
 @app.command()
-def mcp() -> None:
-    """Запустить MCP-сервер (stdio) - его подключает Claude Code."""
-    from spool.mcp.server import main
+def mcp(
+    http: bool = typer.Option(
+        None, "--http/--stdio", help="Слушать по сети вместо stdio (SPOOL_MCP_HTTP)."
+    ),
+    host: str = typer.Option(None, help="Адрес для --http (SPOOL_MCP_HOST)."),
+    port: int = typer.Option(None, help="Порт для --http (SPOOL_MCP_PORT)."),
+    path: str = typer.Option(None, help="Путь эндпоинта для --http (SPOOL_MCP_PATH)."),
+) -> None:
+    """Запустить MCP-сервер: stdio по умолчанию, с --http - по сети.
 
-    main()
+    stdio подключает Claude Code на этой же машине. По сети (--http) вход
+    требует X-Spool-Token со значением SPOOL_API_TOKEN - тот же секрет, что у
+    REST.
+    """
+    from spool.mcp.server import main, run_http
+
+    # None у флага означает «не задано в командной строке» - тогда решает
+    # конфиг. Иначе --stdio нечем было бы перебить SPOOL_MCP_HTTP=true.
+    use_http = settings.mcp_http if http is None else http
+    if not use_http:
+        # Логирование намеренно не настраиваем: у stdio канал протокола - это
+        # stdout, и посторонние строки в нём ломают связь с клиентом.
+        main()
+        return
+
+    _setup_logging()
+    try:
+        run_http(host=host, port=port, path=path)
+    except RuntimeError as exc:
+        # Небезопасная конфигурация: человек читает это в логе контейнера,
+        # трейсбек тут только мешает. Код 1 - чтобы оркестратор не счёл
+        # остановку штатной.
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
 
 
 @app.command()

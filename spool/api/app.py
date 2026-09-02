@@ -10,17 +10,11 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from spool import __version__, repository
+from spool.auth import check_network_exposure, token_is_valid
 from spool.config import settings
 from spool.db import connect
 
 logger = logging.getLogger(__name__)
-
-# Адреса, на которых допустим запуск без токена: снаружи машины не достучаться.
-# Кроме IPv4 и имени хоста сюда входит IPv6-loopback в обеих привычных формах:
-# голой (`::1`, её ждёт uvicorn) и в квадратных скобках (`[::1]`, так пишут в
-# URL и иногда переносят в конфиги). Обе однозначно означают loopback, поэтому
-# принять лишнюю форму безопасно, а отвергнуть - ложное срабатывание.
-LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
 # Типы, которые разрешено повторить в Content-Type как есть. Принцип белого
 # списка, а не чёрного: mime_type записи пришёл вместе с файлом от постороннего
@@ -61,7 +55,9 @@ def safe_media_type(mime_type: str | None) -> str:
 
 
 async def require_token(x_spool_token: str | None = Header(default=None)) -> None:
-    if settings.api_token and x_spool_token != settings.api_token:
+    # Сама проверка живёт в spool.auth: то же правило применяет MCP по сети,
+    # и разъехаться они не должны.
+    if not await token_is_valid(x_spool_token):
         raise HTTPException(status_code=401, detail="Неверный или отсутствующий X-Spool-Token")
 
 
@@ -70,19 +66,7 @@ async def lifespan(app: FastAPI):
     # API отдаёт весь архив личной переписки и умеет отправлять сообщения от
     # имени бота, поэтому небезопасную комбинацию «без токена и не на loopback»
     # запрещаем прямо на старте, а не ждём, пока открытый порт кто-то найдёт.
-    if not settings.api_token:
-        if settings.api_host not in LOOPBACK_HOSTS:
-            raise RuntimeError(
-                f"SPOOL_API_TOKEN пуст, а API слушает {settings.api_host} - вся личная "
-                "переписка и отправка сообщений окажутся доступны без авторизации. "
-                "Задайте SPOOL_API_TOKEN или слушайте только loopback "
-                "(SPOOL_API_HOST=127.0.0.1)."
-            )
-        logger.warning(
-            "SPOOL_API_TOKEN пуст: API работает без авторизации. Это допустимо "
-            "только потому, что он слушает loopback (%s).",
-            settings.api_host,
-        )
+    check_network_exposure(settings.api_host, "API", "SPOOL_API_HOST")
     # Пула больше нет, прогревать нечего. Вместо этого проверяем на старте, что
     # база доступна и миграции накачены - иначе первое же обращение упало бы с
     # невнятной ошибкой про отсутствующую таблицу.
