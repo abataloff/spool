@@ -17,21 +17,22 @@ import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from itertools import count
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
-from spool import __version__, repository
+from spool import __version__, auth, repository
 from spool.admin import throttle
 from spool.admin.routes import STATIC_FILES
 from spool.admin.session import COOKIE_NAME, hash_token
 from spool.api.app import app
 from spool.config import settings
-from spool.db import connect, transaction
+from spool.db import connect, from_db_time, transaction
 from spool.media.serve import SAFE_MEDIA_TYPES
-from tests.conftest import scalar, seed_chat
+from tests.conftest import API_TOKEN, scalar, seed_chat
 
 #: Пароль панели. Только латиница: сверка идёт через secrets.compare_digest, а
 #: он отказывается сравнивать строки с не-ASCII символами.
@@ -46,7 +47,14 @@ CLIENT_ADDRESS = "203.0.113.10"
 OTHER_ADDRESS = "198.51.100.7"
 
 #: Страницы, которые без сессии обязаны отправлять на форму входа.
-PAGES = ["/admin/", "/admin/chats", "/admin/chats/1", "/admin/outbox", "/admin/media"]
+PAGES = [
+    "/admin/",
+    "/admin/chats",
+    "/admin/chats/1",
+    "/admin/outbox",
+    "/admin/media",
+    "/admin/integrations",
+]
 
 #: Страницы, доступные вошедшему. Страница чата проверяется отдельно - ей
 #: нужен id чата из фикстуры.
@@ -56,10 +64,17 @@ AUTHORIZED_PAGES = [
     "/admin/chats",
     "/admin/outbox",
     "/admin/media",
+    "/admin/integrations",
 ]
 
 #: Действия панели - все POST, все меняют состояние, все требуют CSRF-токен.
-ACTIONS = ["send", "outbox-retry", "outbox-cancel", "media-retry"]
+ACTIONS = ["send", "outbox-retry", "outbox-cancel", "media-retry", "key-issue", "key-revoke"]
+
+#: Значение ключа интеграции в разметке: 64 шестнадцатеричных символа подряд.
+#: Ищем регуляркой, потому что проверяется именно то, что видит человек на
+#: странице, - а второй раз это значение взять неоткуда, в базе только хеш.
+#: Хеш такой же длины, поэтому «ровно одно совпадение» заодно ловит его показ.
+KEY_VALUE = re.compile(r"\b[0-9a-f]{64}\b")
 
 
 # --- Работа с базой из синхронного теста -----------------------------------
@@ -220,6 +235,23 @@ def add_media(migrated) -> Callable[..., int]:
     return add
 
 
+@pytest.fixture
+def add_key() -> Callable[..., int]:
+    """Выпущенный ключ интеграции - тем же путём, каким его выпускает панель.
+
+    Через spool.auth.issue_key, а не прямым INSERT: тестам про отзыв важно,
+    чтобы в базе лежала настоящая строка с настоящим хешем, - иначе проверка
+    «ключ перестал пускать» проверяла бы не то, что происходит на самом деле.
+    """
+    counter = count(1)
+
+    def add(name: str | None = None, expires_at: Any = None) -> int:
+        _, row = asyncio.run(auth.issue_key(name or f"интеграция {next(counter)}", expires_at))
+        return row["id"]
+
+    return add
+
+
 @dataclass(frozen=True)
 class Action:
     """Одно действие панели: куда слать форму, чем и как выглядит состояние в БД."""
@@ -230,7 +262,7 @@ class Action:
 
 
 @pytest.fixture
-def action(request, chat_id, add_outbox, add_media) -> Action:
+def action(request, chat_id, add_outbox, add_media, add_key) -> Action:
     """Действие панели вместе со способом убедиться, что оно не применилось."""
     kind = request.param
     if kind == "send":
@@ -245,6 +277,21 @@ def action(request, chat_id, add_outbox, add_media) -> Action:
             path=f"/admin/outbox/{outbox_id}/{kind.removeprefix('outbox-')}",
             form={},
             state=lambda: outbox_state(outbox_id),
+        )
+    if kind == "key-issue":
+        return Action(
+            path="/admin/integrations/issue",
+            form={"name": "ключ, которого никто не выпускал", "expires_days": ""},
+            state=lambda: db_scalar("SELECT COUNT(*) FROM integration_keys"),
+        )
+    if kind == "key-revoke":
+        key_id = add_key("работающая интеграция")
+        return Action(
+            path=f"/admin/integrations/{key_id}/revoke",
+            form={"confirm": "yes"},
+            state=lambda: db_scalar(
+                "SELECT COALESCE(revoked_at, '-') FROM integration_keys WHERE id = ?", (key_id,)
+            ),
         )
     media_id = add_media(status="failed")
     return Action(
@@ -1465,3 +1512,332 @@ def test_an_expired_record_does_not_add_up_with_a_new_mistake(client, monkeypatc
     throttle.record_failure(CLIENT_ADDRESS)
 
     assert throttle._failures[CLIENT_ADDRESS].failures == 1, "старые неудачи досчитаны к новой"
+
+
+# --- Интеграции: выпуск, показ значения и отзыв -----------------------------
+#
+# Проверяем не «страница ответила 200», а последствия: выпущенный ключ обязан
+# пускать в REST сразу, отозванный - переставать сразу, а значение обязано
+# существовать ровно в одном ответе и больше нигде - ни на второй загрузке
+# страницы, ни в базе, ни в логах.
+
+
+def issue_key_through_the_panel(
+    test_client: TestClient, csrf: str, name: str = "Claude Code на ноутбуке", days: str = ""
+) -> str:
+    """Выпускает ключ формой панели и возвращает показанное значение.
+
+    Значение выкусываем из разметки, потому что взять его больше негде: в базе
+    только хеш, и это единственный ответ, в котором оно вообще есть.
+    """
+    response = test_client.post(
+        "/admin/integrations/issue",
+        data={"name": name, "expires_days": days, "csrf_token": csrf},
+    )
+    assert response.status_code == 200, "выпуск не довёл до страницы со значением"
+    shown = KEY_VALUE.findall(response.text)
+    assert len(shown) == 1, f"страница показала не одно значение ключа, а {len(shown)}"
+    return shown[0]
+
+
+def only_key_id() -> int:
+    return db_scalar("SELECT id FROM integration_keys")
+
+
+def rest_with(test_client: TestClient, value: str) -> int:
+    """Код ответа REST на ключ - тот же вход, которым ходят интеграции."""
+    return test_client.get("/chats", headers={"X-Spool-Token": value}).status_code
+
+
+@pytest.fixture
+def api_token(monkeypatch) -> str:
+    """Непустой SPOOL_API_TOKEN на время теста.
+
+    Без него сервис работает вовсе без авторизации и пускает кого угодно - на
+    таком фоне «отозванный ключ больше не пускает» не проверить: не пускать
+    было бы нечему.
+    """
+    monkeypatch.setattr(settings, "api_token", API_TOKEN)
+    return API_TOKEN
+
+
+def test_a_key_issued_in_the_panel_opens_rest_at_once(logged_in, api_token):
+    """Выпущенный панелью ключ работает сразу - ничего перезапускать не нужно."""
+    client, csrf = logged_in
+
+    value = issue_key_through_the_panel(client, csrf)
+
+    assert rest_with(client, value) == 200, "свежий ключ не пускает в REST"
+
+
+def test_a_key_revoked_in_the_panel_stops_working_at_once(logged_in, api_token):
+    """Отзыв кнопкой закрывает доступ немедленно, без перезапуска сервиса.
+
+    Проверяем по самому входу, а не по строке в базе: отзыв обещает не запись
+    revoked_at, а то, что ключ перестал пускать.
+    """
+    client, csrf = logged_in
+    value = issue_key_through_the_panel(client, csrf)
+    assert rest_with(client, value) == 200
+
+    response = client.post(
+        f"/admin/integrations/{only_key_id()}/revoke",
+        data={"csrf_token": csrf, "confirm": "yes"},
+    )
+
+    assert response.status_code == 200
+    assert rest_with(client, value) == 401, "отозванный ключ продолжает пускать"
+    assert db_scalar("SELECT revoked_at FROM integration_keys") is not None
+
+
+def test_the_key_value_is_shown_once_and_a_reload_does_not_bring_it_back(logged_in):
+    """Значение живёт ровно в одном ответе, и страница честно об этом говорит.
+
+    Главная ловушка этого экрана: человек закрывает страницу, не сохранив ключ,
+    и приходит за ним обратно. Приходить не за чем - в базе только хеш, - и
+    обновление страницы обязано это подтверждать, а не показывать значение
+    снова.
+    """
+    client, csrf = logged_in
+
+    value = issue_key_through_the_panel(client, csrf)
+    again = client.get("/admin/integrations")
+
+    assert value not in again.text, "значение вернулось после перезагрузки"
+    assert KEY_VALUE.findall(again.text) == [], "на странице снова 64 знака шестнадцатеричных"
+    assert value[:8] in again.text, "префикс не показан - ключ не узнать в списке"
+    assert "один раз" in client.get("/admin/integrations").text, (
+        "страница не предупреждает, что значение показывается один раз"
+    )
+
+
+def test_the_issued_value_belongs_to_the_session_that_asked_for_it(logged_in, monkeypatch):
+    """Ключ, выпущенный в одной вкладке, не достаётся другому вошедшему.
+
+    Значение ждёт показа в памяти процесса, и ключом там служит сессия: без
+    этого соседний администратор, открывший раздел в тот же момент, забрал бы
+    чужой ключ - и первый не увидел бы его вовсе.
+    """
+    client, csrf = logged_in
+    client.post(
+        "/admin/integrations/issue",
+        data={"name": "воркер отчётов", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+
+    with TestClient(app, client=(OTHER_ADDRESS, 40000)) as other:
+        login(other)
+        stranger = other.get("/admin/integrations")
+
+    assert KEY_VALUE.findall(stranger.text) == [], "чужая сессия увидела значение ключа"
+    assert len(KEY_VALUE.findall(client.get("/admin/integrations").text)) == 1, (
+        "значение не досталось той сессии, которая ключ выпускала"
+    )
+
+
+def test_the_value_reaches_neither_the_url_nor_the_log_nor_the_database(logged_in, caplog):
+    """Значение не попадает ни в адрес, ни в журнал, ни в базу - только в ответ.
+
+    Адрес запроса пишет журнал доступа uvicorn, а логи и бэкапы базы переживают
+    и вкладку, и страницу: любой из трёх путей означал бы, что «показывается
+    один раз» - неправда.
+    """
+    client, csrf = logged_in
+
+    with caplog.at_level(logging.DEBUG):
+        redirect = client.post(
+            "/admin/integrations/issue",
+            data={"name": "воркер отчётов", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        value = KEY_VALUE.findall(client.get("/admin/integrations").text)[0]
+
+    assert redirect.headers["location"] == "/admin/integrations", "значение уехало в адрес"
+    assert value not in caplog.text, "значение ключа попало в лог"
+    assert value not in redirect.text
+    # Сам факт выпуска в журнале быть обязан: иначе проверка выше зеленела бы и
+    # на панели, которая про выпуск ключей вообще молчит.
+    assert "выпущен ключ интеграции" in caplog.text
+    assert db_scalar("SELECT key_hash FROM integration_keys") == auth.hash_key(value)
+    assert db_scalar(
+        "SELECT COUNT(*) FROM integration_keys WHERE key_hash = ?", (value,)
+    ) == 0, "в базе лежит само значение ключа"
+
+
+def test_the_list_shows_what_a_person_needs_and_not_the_hash(logged_in, add_key):
+    """В списке есть всё, чем ключ узнают, и нет хеша.
+
+    Хеш человеку бесполезен: восстановить из него значение нельзя, а на экране
+    он лишний раз светит содержимое базы.
+    """
+    client, csrf = logged_in
+    add_key("воркер отчётов", datetime.now(UTC) + timedelta(days=30))
+    db_execute(
+        "UPDATE integration_keys SET last_used_at = '2026-01-01 10:00:00',"
+        " last_used_ip = '203.0.113.10'"
+    )
+
+    page = client.get("/admin/integrations").text
+
+    assert db_scalar("SELECT key_hash FROM integration_keys") not in page, "показан хеш ключа"
+    assert KEY_VALUE.findall(page) == [], "на странице 64 шестнадцатеричных знака подряд"
+    assert "воркер отчётов" in page
+    assert db_scalar("SELECT prefix FROM integration_keys") in page, "нет префикса"
+    assert "write" in page, "нет области действия"
+    assert "203.0.113.10" in page, "не видно, откуда ходили"
+    assert "01.01.2026" in page, "не видно, когда ходили последний раз"
+
+
+def test_revoke_without_confirmation_leaves_the_key_working(logged_in, api_token):
+    """Без подтверждения отзыв не происходит - как и отправка сообщения.
+
+    Отзыв ломает работающую интеграцию, и промах мимо кнопки стоит дороже
+    лишнего клика, поэтому проверяем не только код ответа, но и то, что ключ
+    после отказа продолжает пускать.
+    """
+    client, csrf = logged_in
+    value = issue_key_through_the_panel(client, csrf)
+
+    response = client.post(
+        f"/admin/integrations/{only_key_id()}/revoke", data={"csrf_token": csrf}
+    )
+
+    assert response.status_code == 400
+    assert db_scalar("SELECT revoked_at FROM integration_keys") is None
+    assert rest_with(client, value) == 200, "ключ отозвался без подтверждения"
+
+
+def test_revoking_the_same_key_twice_keeps_the_first_time(logged_in, add_key):
+    """Повторный отзыв - 409 и не переписывает время первого.
+
+    По времени отзыва потом и разбираются, когда интеграция замолчала.
+    """
+    client, csrf = logged_in
+    key_id = add_key("воркер отчётов")
+    form = {"csrf_token": csrf, "confirm": "yes"}
+    assert client.post(f"/admin/integrations/{key_id}/revoke", data=form).status_code == 200
+    first = db_scalar("SELECT revoked_at FROM integration_keys WHERE id = ?", (key_id,))
+
+    again = client.post(f"/admin/integrations/{key_id}/revoke", data=form)
+
+    assert again.status_code == 409
+    assert db_scalar("SELECT revoked_at FROM integration_keys WHERE id = ?", (key_id,)) == first
+
+
+def test_revoking_a_key_that_does_not_exist_is_not_invented(logged_in):
+    """Несуществующий номер - 404, а не молчаливый успех."""
+    client, csrf = logged_in
+
+    response = client.post(
+        "/admin/integrations/404/revoke", data={"csrf_token": csrf, "confirm": "yes"}
+    )
+
+    assert response.status_code == 404
+
+
+def test_revoking_one_key_does_not_touch_the_others(logged_in, api_token):
+    """Отзыв точечный - в этом и был весь смысл ключей вместо общего токена."""
+    client, csrf = logged_in
+    first = issue_key_through_the_panel(client, csrf, "первая интеграция")
+    second = issue_key_through_the_panel(client, csrf, "вторая интеграция")
+    first_id = db_scalar("SELECT id FROM integration_keys ORDER BY id LIMIT 1")
+
+    client.post(
+        f"/admin/integrations/{first_id}/revoke", data={"csrf_token": csrf, "confirm": "yes"}
+    )
+
+    assert rest_with(client, first) == 401
+    assert rest_with(client, second) == 200, "отзыв задел соседний ключ"
+    assert rest_with(client, API_TOKEN) == 200, "отзыв задел конфиговый токен"
+
+
+@pytest.mark.parametrize("name", ["", "   "], ids=["empty", "spaces"])
+def test_a_key_without_a_name_is_not_issued(logged_in, name):
+    """Имя обязательно: по нему потом узнают, чей это ключ."""
+    client, csrf = logged_in
+
+    response = client.post(
+        "/admin/integrations/issue", data={"name": name, "csrf_token": csrf}
+    )
+
+    assert response.status_code == 400
+    assert db_scalar("SELECT COUNT(*) FROM integration_keys") == 0
+    assert "Имя ключа пустое" in response.text, "отказ без объяснения"
+
+
+@pytest.mark.parametrize("days", ["0", "-5", "неделя", "3.5"])
+def test_a_nonsense_expiry_does_not_issue_a_key(logged_in, days):
+    """Ноль, минус и «неделя» - отказ на той же странице, а не мёртвый ключ.
+
+    Ключ со сроком в прошлом истёк бы в момент выпуска: человек унёс бы
+    значение, а работать оно не начало бы вовсе.
+    """
+    client, csrf = logged_in
+
+    response = client.post(
+        "/admin/integrations/issue",
+        data={"name": "воркер отчётов", "expires_days": days, "csrf_token": csrf},
+    )
+
+    assert response.status_code == 400
+    assert db_scalar("SELECT COUNT(*) FROM integration_keys") == 0
+    assert "Срок действия" in response.text
+
+
+def test_the_expiry_from_the_form_reaches_the_key(logged_in, api_token):
+    """Срок из формы доезжает до базы, а пустое поле означает «бессрочно»."""
+    client, csrf = logged_in
+
+    issue_key_through_the_panel(client, csrf, "воркер отчётов", days="7")
+    expires_at = from_db_time(db_scalar("SELECT expires_at FROM integration_keys"))
+
+    assert abs(expires_at - (datetime.now(UTC) + timedelta(days=7))) < timedelta(minutes=1)
+
+    issue_key_through_the_panel(client, csrf, "Claude Code на ноутбуке")
+
+    assert db_scalar("SELECT COUNT(*) FROM integration_keys WHERE expires_at IS NULL") == 1
+
+
+def test_an_expired_key_is_shown_as_expired(logged_in, add_key):
+    """Истёкший ключ помечен в списке и отозвать его больше нечего.
+
+    Иначе колонка состояния говорила бы «действует» про ключ, которого сервис
+    уже не пускает.
+    """
+    client, _ = logged_in
+    add_key("вчерашняя интеграция", datetime.now(UTC) - timedelta(days=1))
+
+    page = client.get("/admin/integrations").text
+
+    assert "истёк" in page
+
+
+def test_the_page_says_the_keys_limit_nothing_without_a_token(logged_in, monkeypatch):
+    """При пустом SPOOL_API_TOKEN список честно говорит, что ключи ничего не значат.
+
+    Сервис в этом режиме пускает всех, включая отозванные ключи и запросы вовсе
+    без заголовка, - а колонка «действует» читалась бы как «доступ ограничен».
+    """
+    client, _ = logged_in
+    monkeypatch.setattr(settings, "api_token", "")
+
+    page = client.get("/admin/integrations").text
+
+    assert "пускает всех" in page
+
+
+def test_the_page_asks_for_migrations_instead_of_falling(logged_in):
+    """База без миграции 005 - объяснение и 503, а не пятисотка с трейсбеком.
+
+    Так выглядит установка, которая обновилась, но не накатила миграции:
+    чинится это одной командой, и сказать про неё надо на странице.
+    """
+    client, _ = logged_in
+    db_execute("DROP TABLE integration_keys")
+
+    response = client.get("/admin/integrations")
+
+    assert response.status_code == 503
+    assert "spool migrate" in response.text
+    # Формы выпуска в этом состоянии быть не должно: выпускать некуда.
+    assert "/admin/integrations/issue" not in response.text

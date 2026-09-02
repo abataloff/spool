@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% set page = 'integrations' %}
+{% block title %}Интеграции - spool{% endblock %}
+{% block content %}
+<h1>Интеграции</h1>
+<p class="muted subtitle">
+  Ключи доступа к REST и MCP - по одному на интеграцию. Передаются заголовком
+  <code>{{ token_header }}</code>. Отзыв действует сразу, перезапускать сервис не нужно.
+</p>
+
+{% if keys is none %}
+{# Таблицы ключей в базе нет: сервис обновили, а миграции не накатили. Форму
+   выпуска в этом состоянии не показываем - выпускать некуда. #}
+<div class="notice bad">
+  В базе нет таблицы <code>integration_keys</code>: миграции не накачены.
+  Выполните <code>spool migrate</code> - и ключи заработают, ничего не теряя.
+</div>
+{% else %}
+
+{% if issued %}
+{# Единственное место, где значение ключа вообще появляется на экране: в базе
+   лежит только его sha256, и второй раз показать его неоткуда. #}
+<div class="notice ok">
+  <p>
+    <strong>Ключ{% if issued.key %} #{{ issued.key.id }} «{{ issued.key.name }}»{% endif %}
+    выпущен. Значение показывается один раз - сохраните его сейчас.</strong>
+  </p>
+  <p class="key-value"><code>{{ issued.value }}</code></p>
+  <p class="small">
+    В базе лежит только sha256 от этого значения, поэтому показать его второй
+    раз неоткуда: обновление страницы его уже не вернёт. Потерянный ключ не
+    восстанавливают, а отзывают и выпускают заново. Передавать в заголовке
+    <code>{{ token_header }}</code>.
+  </p>
+</div>
+{% endif %}
+
+{% if error %}<div class="notice bad">{{ error }}</div>{% endif %}
+
+{% if not api_token_set %}
+{# Состояние сервиса, а не свойство ключа, поэтому отдельной строкой: при
+   пустом SPOOL_API_TOKEN колонка «действует» иначе читалась бы как «доступ
+   ограничен этим ключом», чего нет. #}
+<div class="notice bad">
+  <code>SPOOL_API_TOKEN</code> пуст - сервис пускает всех, включая отозванные
+  ключи и запросы вообще без заголовка. Пока он пуст, ключи ниже ничего не
+  ограничивают.
+</div>
+{% endif %}
+
+<div class="table-wrap">
+<table>
+  <tr>
+    <th>#</th><th>Имя</th><th>Префикс</th><th>Область</th><th>Выпущен</th>
+    <th>Истекает</th><th>Последний раз</th><th>Состояние</th><th></th>
+  </tr>
+  {% for key in keys %}
+  <tr>
+    <td class="muted">{{ key.id }}</td>
+    <td>{{ key.name }}</td>
+    <td><code>{{ key.prefix }}...</code></td>
+    <td>{{ key.scope }}</td>
+    <td class="muted">{{ key.created_at }}</td>
+    <td class="muted">{{ key.expires_at }}</td>
+    <td class="muted">
+      {{ key.last_used_at }}{% if key.last_used_ip %} с {{ key.last_used_ip }}{% endif %}
+    </td>
+    <td><span class="pill {{ key.tone }}">{{ key.state }}</span></td>
+    <td>
+      {% if key.revocable %}
+      {# Подтверждение галочкой - как у отправки сообщения: отзыв ломает
+         работающую интеграцию сразу, и промах мимо кнопки дороже клика. #}
+      <form method="post" action="/admin/integrations/{{ key.id }}/revoke" class="revoke">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label><input type="checkbox" name="confirm" value="yes" required> подтверждаю</label>
+        <button type="submit">Отозвать</button>
+      </form>
+      {% endif %}
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="9" class="muted">Ключей нет - выпустите первый.</td></tr>
+  {% endfor %}
+</table>
+</div>
+<p class="muted small">
+  Отозванные ключи из списка не исчезают: «отозван тогда-то» - это и есть ответ
+  на вопрос, почему интеграция перестала ходить. Адрес в колонке «последний
+  раз» справочный: это адрес соединения, каким его видит сервис, и за обратным
+  прокси там будет прокси, пока не задан <code>SPOOL_TRUSTED_PROXIES</code>.
+  Отметка обновляется не чаще раза в минуту на ключ.
+</p>
+
+<h2>Выпустить ключ</h2>
+<form method="post" action="/admin/integrations/issue" class="issue-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <p>
+    <label>Чей это ключ<br>
+      <input type="text" name="name" required placeholder="Claude Code на ноутбуке"></label>
+  </p>
+  <p>
+    <label>Срок действия, дней<br>
+      <input type="text" name="expires_days" inputmode="numeric"
+             placeholder="пусто - бессрочный"></label>
+  </p>
+  <button class="primary" type="submit">Выпустить</button>
+</form>
+<p class="muted small">
+  Значение нового ключа появится на этой странице сразу после выпуска и ровно
+  один раз: в базу оно не попадает, там только его sha256. Область действия у
+  всех выпущенных ключей - <code>write</code>: разделение «только чтение» пока
+  не работает, и предлагать выбор, который ничего не ограничивает, было бы
+  обещанием несуществующего.
+</p>
+{% endif %}
+{% endblock %}
