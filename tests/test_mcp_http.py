@@ -144,15 +144,14 @@ def test_network_exposure_with_token_is_allowed(monkeypatch):
     check_network_exposure("0.0.0.0", "MCP", "SPOOL_MCP_HOST")
 
 
-async def test_latin1_token_works_over_http(database_file, monkeypatch):
-    """«é» представим в latin-1 и через заголовок проходит - сервис обязан и
-    стартовать с таким токеном, и пускать по нему.
+async def test_ascii_token_works_over_http(database_file, monkeypatch):
+    """Обычный ASCII-токен проходит по сети, а без него - отказ.
 
-    Значение шлём байтами latin-1: так кодируют заголовки http.client и
-    requests, а httpx не-ASCII строку отказывается кодировать сам.
+    Проверка идёт против настоящего сервера: заголовок здесь и есть байты, и
+    именно так до сравнения секретов доезжает значение от клиента.
     """
     await migrate()
-    token = "sécret-9f2c"
+    token = "secret-9f2c"
     monkeypatch.setattr(settings, "api_token", token)
 
     port = free_port()
@@ -165,7 +164,7 @@ async def test_latin1_token_works_over_http(database_file, monkeypatch):
         await asyncio.sleep(0.02)
     try:
         url = f"http://127.0.0.1:{port}/mcp"
-        allowed = await post_raw(url, {b"X-Spool-Token": token.encode("latin-1")})
+        allowed = await post_raw(url, {"X-Spool-Token": token})
         rejected = await post_raw(url, {})
     finally:
         server.should_exit = True
@@ -188,12 +187,26 @@ def test_non_latin1_token_refuses_start(monkeypatch):
     assert "openssl rand -hex 32" in str(excinfo.value)
 
 
-def test_transferable_tokens_are_allowed(monkeypatch):
-    """ASCII и latin-1 («é») через заголовок проходят - старт разрешён."""
+def test_ascii_tokens_are_allowed(monkeypatch):
+    """ASCII-токен проходит проверку - именно такие и рекомендуем."""
     monkeypatch.setattr(settings, "api_token", TOKEN)
     check_token_is_transferable()
-    monkeypatch.setattr(settings, "api_token", "sécret-9f2c")
+    monkeypatch.setattr(settings, "api_token", "0123456789abcdef" * 4)
     check_token_is_transferable()
+
+
+def test_token_with_diacritics_refuses_start(monkeypatch):
+    """«é» формально представим в latin-1, но старт всё равно запрещён.
+
+    httpx - на нём работает клиент MCP SDK - отказывается кодировать не-ASCII
+    заголовок вовсе, а curl из UTF-8-терминала пришлёт два байта, которые
+    сервер прочитает как другую строку. Для этих клиентов остался бы ровно
+    тот симптом, ради которого проверка и писалась.
+    """
+    monkeypatch.setattr(settings, "api_token", "sécret-9f2c")
+
+    with pytest.raises(RuntimeError, match="не-ASCII"):
+        check_token_is_transferable()
 
 
 def test_empty_token_passes_transferability_check(monkeypatch):
