@@ -32,6 +32,7 @@ SAFE_MEDIA_TYPES = frozenset(
         "audio/mpeg",
         "audio/ogg",
         "audio/mp4",
+        "audio/wav",
         "video/mp4",
         "video/webm",
         "video/quicktime",

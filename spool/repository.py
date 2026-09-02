@@ -749,16 +749,19 @@ async def create_admin_session(
     conn: aiosqlite.Connection,
     token_hash: str,
     csrf_token: str,
+    password_hash: str,
     ttl: timedelta,
     user_agent: str | None = None,
     remote_addr: str | None = None,
 ) -> None:
     await conn.execute(
-        "INSERT INTO admin_sessions (token_hash, csrf_token, expires_at, user_agent, remote_addr)"
-        " VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO admin_sessions"
+        " (token_hash, csrf_token, password_hash, expires_at, user_agent, remote_addr)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
         (
             token_hash,
             csrf_token,
+            password_hash,
             to_db_time(datetime.now(UTC) + ttl),
             user_agent,
             remote_addr,
@@ -767,22 +770,32 @@ async def create_admin_session(
 
 
 async def get_admin_session(
-    conn: aiosqlite.Connection, token_hash: str
+    conn: aiosqlite.Connection, token_hash: str, password_hash: str
 ) -> dict[str, Any] | None:
-    """Живая сессия по хешу cookie. Протухшая считается отсутствующей."""
+    """Живая сессия по хешу cookie. Протухшая считается отсутствующей.
+
+    Отпечаток пароля - часть условия, а не проверка после выборки: сессия,
+    выданная при другом пароле, не должна существовать для вызывающего вовсе.
+    Так смена SPOOL_ADMIN_PASSWORD гасит все прежние сессии разом - иначе
+    «сменил пароль» не было бы ответом на утечку cookie.
+    """
     async with conn.execute(
-        "SELECT * FROM admin_sessions WHERE token_hash = ? AND expires_at > ?",
-        (token_hash, now_db_time()),
+        "SELECT * FROM admin_sessions"
+        " WHERE token_hash = ? AND password_hash = ? AND expires_at > ?",
+        (token_hash, password_hash, now_db_time()),
     ) as cursor:
         row = await cursor.fetchone()
     return row_to_dict(row) if row else None
 
 
-async def touch_admin_session(conn: aiosqlite.Connection, token_hash: str) -> None:
-    await conn.execute(
-        "UPDATE admin_sessions SET last_seen_at = ? WHERE token_hash = ?",
-        (now_db_time(), token_hash),
+async def delete_admin_sessions_of_other_passwords(
+    conn: aiosqlite.Connection, password_hash: str
+) -> int:
+    """Убирает сессии, выданные при другом пароле: они уже недействительны."""
+    cursor = await conn.execute(
+        "DELETE FROM admin_sessions WHERE password_hash <> ?", (password_hash,)
     )
+    return cursor.rowcount
 
 
 async def delete_admin_session(conn: aiosqlite.Connection, token_hash: str) -> None:
@@ -818,7 +831,11 @@ async def account_states(conn: aiosqlite.Connection) -> list[dict[str, Any]]:
         SELECT a.id, a.label, a.source, a.username, a.enabled,
                a.last_poll_at, a.last_error,
                (SELECT COUNT(*) FROM chats c WHERE c.account_id = a.id) AS chats,
-               (SELECT MAX(m.sent_at) FROM messages m WHERE m.account_id = a.id)
+               -- Берём максимум по chats.last_message_at, а не MAX(messages.sent_at):
+               -- у messages нет индекса по account_id, и запрос сваливался в полный
+               -- проход - на полумиллионе сообщений это сотня миллисекунд ровно
+               -- тогда, когда бот замолчал, то есть когда панель и открывают.
+               (SELECT MAX(c.last_message_at) FROM chats c WHERE c.account_id = a.id)
                    AS last_message_at
         FROM accounts a
         ORDER BY a.label
@@ -869,10 +886,14 @@ async def list_outbox(
     """Очередь исходящих с названием чата - в панели нужен не chat_id, а с кем."""
     async with conn.execute(
         """
+        -- LEFT JOIN, а не внутренний: запись без чата иначе выпала бы из
+        -- списка, оставшись в сводке по статусам, - и починить её из панели
+        -- было бы нечем. Сейчас это недостижимо (внешний ключ с CASCADE),
+        -- но цена страховки нулевая.
         SELECT o.*, c.title AS chat_title, c.external_chat_id, a.label AS account
         FROM outbox o
-        JOIN chats c ON c.id = o.chat_id
-        JOIN accounts a ON a.id = c.account_id
+        LEFT JOIN chats c ON c.id = o.chat_id
+        LEFT JOIN accounts a ON a.id = c.account_id
         WHERE :status IS NULL OR o.status = :status
         ORDER BY o.id DESC
         LIMIT :limit
@@ -889,11 +910,18 @@ async def retry_outbox(conn: aiosqlite.Connection, outbox_id: int) -> bool:
     Только из failed: pending и так ждёт очереди, sending держит воркер (его
     вызволяет таймаут аренды), а sent повторять нельзя - это второе сообщение
     человеку, а не повтор доставки.
+
+    Условия на external_message_id недостаточно было бы заменить проверкой
+    статуса. Запись может лежать в failed, будучи доставленной: зависший
+    воркер отпускает аренду, вторая попытка уходит успешно, а запоздалый
+    ответ первого воркера помечает запись failed. Статус врёт, а проставленный
+    external_message_id - нет, и именно он отличает «не ушло» от «ушло,
+    но мы об этом узнали криво».
     """
     cursor = await conn.execute(
         "UPDATE outbox SET status = 'pending', attempts = 0, next_attempt_at = ?,"
         " last_error = NULL"
-        " WHERE id = ? AND status = 'failed'",
+        " WHERE id = ? AND status = 'failed' AND external_message_id IS NULL",
         (now_db_time(), outbox_id),
     )
     return cursor.rowcount > 0
@@ -903,8 +931,17 @@ async def cancel_outbox(conn: aiosqlite.Connection, outbox_id: int) -> bool:
     """Снятие записи с отправки. Уже отправленное не трогаем - оно у человека."""
     # next_attempt_at объявлен NOT NULL, поэтому не обнуляем его, а отодвигаем
     # смыслом статуса: failed воркер не берёт независимо от срока.
+    #
+    # Прежнюю ошибку не затираем, а дописываем: причина неудачной отправки
+    # больше нигде не хранится, а панель её показывает - обменять «Telegram
+    # ответил 403» на «отменено из панели» значит потерять единственный след
+    # того, почему запись вообще не ушла.
     cursor = await conn.execute(
-        "UPDATE outbox SET status = 'failed', last_error = 'отменено из панели'"
+        "UPDATE outbox SET status = 'failed',"
+        " last_error = CASE"
+        "   WHEN last_error IS NULL OR last_error = '' THEN 'отменено из панели'"
+        "   ELSE last_error || ' (затем отменено из панели)'"
+        " END"
         " WHERE id = ? AND status IN ('pending', 'failed')",
         (outbox_id,),
     )

@@ -6,15 +6,19 @@
 CREATE TABLE admin_sessions (
     token_hash   TEXT    PRIMARY KEY,          -- sha256 от значения cookie
     csrf_token   TEXT    NOT NULL,             -- своё поле у каждой сессии
+    -- Отпечаток пароля, при котором сессия выдана. Сверяется на каждом
+    -- запросе, поэтому смена SPOOL_ADMIN_PASSWORD гасит все прежние сессии.
+    -- Без этого штатная реакция на утечку - «сменил пароль» - не работала бы:
+    -- чужая вкладка продолжала бы открывать панель до конца своего срока.
+    password_hash TEXT   NOT NULL DEFAULT '',
     created_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now')),
     expires_at   TEXT    NOT NULL,
-    last_seen_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now')),
     user_agent   TEXT,
     remote_addr  TEXT
 );
 
 -- Выборка живых сессий и уборка протухших идут по сроку.
-CREATE INDEX idx_admin_sessions_expires ON admin_sessions (expires_at);
+CREATE INDEX admin_sessions_expires_idx ON admin_sessions (expires_at);
 
 -- Отметка живости источника. По последнему сообщению судить нельзя: в тихом
 -- чате апдейтов нет часами, и остановившийся коллектор выглядел бы так же, как

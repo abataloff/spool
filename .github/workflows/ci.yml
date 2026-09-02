@@ -113,9 +113,18 @@ jobs:
       # из дерева репозитория - проверяется именно то, что уедет в образ.
       - name: Admin templates in installed package
         run: |
+          # Список ожидаемого снимаем в репозитории, а саму проверку запускаем
+          # из /tmp: иначе рядом с интерпретатором оказывается дерево spool/,
+          # sys.path подхватывает его первым, и files("spool") показывает
+          # репозиторий вместо установленного пакета - шаг проверял бы сам себя
+          # и проходил даже с пустым каталогом шаблонов в wheel.
+          python -c "import pathlib, json; print(json.dumps(sorted(p.name for p in pathlib.Path('spool/admin/templates').iterdir() if p.suffix == '.html')))" > /tmp/expected-templates.json
+          cd /tmp
           /tmp/venv/bin/python - <<'PY'
+          import json
           import sys
           from importlib.resources import files
+          from pathlib import Path
 
           templates = files("spool") / "admin" / "templates"
           try:
@@ -124,8 +133,12 @@ jobs:
               sys.exit("в установленном пакете нет каталога шаблонов панели")
           if not names:
               sys.exit("в установленном пакете нет ни одного шаблона панели")
-          required = {"base.html", "login.html", "status.html"}
-          if missing := required - names:
+          # Сверяем с полным списком из репозитория, а не с парой имён:
+          # список шаблонов растёт, и проверка «есть base.html» пропустила бы
+          # потерю всех остальных - ровно та дыра, из-за которой миграции
+          # когда-то уехали в образ незамеченными.
+          expected = set(json.loads(Path("/tmp/expected-templates.json").read_text()))
+          if missing := expected - names:
               sys.exit(f"в пакет не попали шаблоны панели: {missing}")
-          print(f"шаблоны панели на месте: {len(names)}")
+          print(f"шаблоны панели на месте: {len(names)} из {len(expected)}")
           PY

@@ -80,7 +80,7 @@ def _page(request: Request, name: str, session: dict, **context: Any) -> HTMLRes
 
 
 @router.get("/login")
-async def login_form(request: Request, error: str | None = None) -> Response:
+async def login_form(request: Request) -> Response:
     if not settings.admin_password:
         # Панель без пароля не работает вовсе - см. комментарий в настройках.
         return templates.TemplateResponse(
@@ -88,8 +88,11 @@ async def login_form(request: Request, error: str | None = None) -> Response:
         )
     if await _current_session(request):
         return RedirectResponse("/admin/", status_code=303)
+    # Текст ошибки не берётся из запроса: панель его никогда не передаёт, а
+    # отражённый параметр на странице ввода пароля - готовая подстава для
+    # фишинга («ваша сессия истекла, введите пароль ещё раз»).
     return templates.TemplateResponse(
-        request, "login.html", {"error": error, "version": __version__}
+        request, "login.html", {"error": None, "version": __version__}
     )
 
 
@@ -179,6 +182,22 @@ async def chats_page(request: Request, unread: bool = False) -> Response:
     return _page(request, "chats.html", session, chats=chats, unread=unread)
 
 
+@router.get("/search")
+async def search_page(request: Request, q: str = Query(default="")) -> Response:
+    """Поиск по архиву. Пустой запрос - просто форма, без обращения к базе."""
+    session = await _current_session(request)
+    if not session:
+        return _login_redirect()
+    results = []
+    if q.strip():
+        async with connect() as conn:
+            # Экранирование ввода под синтаксис FTS5 живёт в repository:
+            # кавычки, звёздочки и слова вроде OR там операторы, и сырой ввод
+            # дал бы синтаксическую ошибку вместо результата поиска.
+            results = await repository.search_messages(conn, q, limit=100)
+    return _page(request, "search.html", session, query=q, results=results)
+
+
 @router.get("/chats/{chat_id}")
 async def chat_page(request: Request, chat_id: int, sent: bool = False) -> Response:
     session = await _current_session(request)
@@ -188,6 +207,10 @@ async def chat_page(request: Request, chat_id: int, sent: bool = False) -> Respo
         messages = await repository.get_messages(conn, chat_id, limit=100)
         chats = await repository.list_chats(conn, CONSUMER, False, limit=500)
     chat = next((c for c in chats if c["id"] == chat_id), None)
+    if chat is None:
+        # Иначе страница рисовала бы пустую переписку и форму отправки в
+        # никуда - отправка потом всё равно упрётся в отсутствующий чат.
+        return HTMLResponse(f"Нет чата с id {chat_id}", status_code=404)
     return _page(
         request,
         "chat.html",
@@ -221,6 +244,12 @@ async def send_message(
         return HTMLResponse("Отправка не подтверждена", status_code=400)
 
     async with connect() as conn:
+        # Проверяем чат до вставки: без этого несуществующий id упирался в
+        # нарушение внешнего ключа и отдавал 500 - сбой сервиса вместо
+        # внятного «нет такого чата».
+        cursor = await conn.execute("SELECT 1 FROM chats WHERE id = ?", (chat_id,))
+        if await cursor.fetchone() is None:
+            return HTMLResponse(f"Нет чата с id {chat_id}", status_code=404)
         async with transaction(conn):
             try:
                 await repository.enqueue_outbox(conn, chat_id, text, str(uuid.uuid4()))
