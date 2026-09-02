@@ -271,11 +271,23 @@ def _run_keys_command(action) -> None:
 
 
 def _format_key_time(value: str | None) -> str:
-    """Время из базы в вид для чтения глазами. Год нужен: сроки бывают дальние."""
+    """Время из базы в вид для чтения глазами - в местной зоне и с её пометкой.
+
+    Год нужен: сроки бывают дальние. Зона - потому что в базе время хранится в
+    UTC, и печатать его как есть нельзя: ключ, отозванный в 01:02 по местному
+    времени, показывался как «02.09.2026 22:02», то есть вчерашним числом. Для
+    «когда последний раз ходили» это терпимо, для срока действия - нет: по этой
+    строке человек решает, жив ключ или пора выпускать новый.
+
+    astimezone() без аргумента переводит в зону машины, %Z дописывает её имя -
+    иначе у строки остаётся два прочтения, и это ровно та неоднозначность, из-за
+    которой путаница и вышла. В контейнере без TZ зона называется UTC, и строка
+    честно об этом говорит.
+    """
     from spool.db import from_db_time
 
     moment = from_db_time(value)
-    return f"{moment:%d.%m.%Y %H:%M}" if moment else "-"
+    return f"{moment.astimezone():%d.%m.%Y %H:%M %Z}" if moment else "-"
 
 
 def _key_state(row: dict) -> str:
@@ -319,7 +331,18 @@ def keys_list() -> None:
             )
             typer.echo(
                 f"#{row['id']:<4} {row['prefix']}...  {row['scope']:<5}  "
-                f"{_key_state(row):<29}  {used:<28}  {row['name']}"
+                f"{_key_state(row):<33}  {used:<32}  {row['name']}"
+            )
+        # Колонка состояния говорит про сам ключ, а при пустом SPOOL_API_TOKEN
+        # сервис пускает вообще всех - и «действует» читалось бы как «доступ
+        # ограничен этим ключом», чего нет. Отдельной строкой, а не в колонке:
+        # это состояние сервиса, а не свойство конкретного ключа.
+        if not settings.api_token:
+            typer.echo(
+                "Внимание: SPOOL_API_TOKEN пуст - сервис пускает всех, включая "
+                "отозванные ключи и запросы без заголовка. Пока он пуст, ключи "
+                "ничего не ограничивают.",
+                err=True,
             )
 
     _run_keys_command(_run)
@@ -375,6 +398,7 @@ def keys_revoke(
 ) -> None:
     """Отозвать ключ. Действует сразу, перезапускать сервис не нужно."""
     from spool import repository
+    from spool.auth import hash_key
     from spool.db import connect, transaction
 
     async def _run() -> None:
@@ -382,15 +406,34 @@ def keys_revoke(
             await _check_schema(conn)
             async with transaction(conn):
                 revoked = await repository.revoke_integration_key(conn, key_id)
+            # Строку читаем в обоих исходах: при удаче - чтобы сверить её хеш с
+            # конфиговым токеном, при отказе - чтобы объяснить его причину.
+            existing = {row["id"]: row for row in await repository.list_integration_keys(conn)}
             if revoked:
                 typer.echo(
                     f"Ключ #{key_id} отозван: он перестаёт работать сразу, "
                     "перезапускать сервис не нужно."
                 )
+                # Обещание «перестаёт работать» бывает неправдой: если это же
+                # значение скопировали ещё и в SPOOL_API_TOKEN, доступ по нему
+                # останется - секрет едет в том же заголовке, и проверка его
+                # примет. Отзыв - ровно та операция, где верят на слово,
+                # поэтому оговариваем вслух. Хеш конфигового токена считаем той
+                # же функцией, значение самого ключа при этом нигде не всплывает.
+                row = existing.get(key_id)
+                if (
+                    row is not None
+                    and settings.api_token
+                    and hash_key(settings.api_token) == row["key_hash"]
+                ):
+                    typer.echo(
+                        "Внимание: это же значение задано в SPOOL_API_TOKEN, и по "
+                        "нему доступ сохраняется. Смените SPOOL_API_TOKEN.",
+                        err=True,
+                    )
                 return
-            # Отказ объясняем по-разному: «нет такого» и «уже отозван» чинятся
-            # по-разному, а из общего «не вышло» непонятно, что делать дальше.
-            existing = {row["id"]: row for row in await repository.list_integration_keys(conn)}
+        # Отказ объясняем по-разному: «нет такого» и «уже отозван» чинятся
+        # по-разному, а из общего «не вышло» непонятно, что делать дальше.
         row = existing.get(key_id)
         if row is None:
             typer.echo(f"Ключа #{key_id} нет. Посмотреть выпущенные: spool keys list", err=True)
