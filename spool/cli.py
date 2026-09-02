@@ -38,14 +38,38 @@ def _setup_logging() -> None:
 
 
 async def _check_schema(conn) -> None:
-    """Короткое сообщение и код 1 вместо трейсбека `no such table` без миграций."""
-    from spool.db import ensure_schema
+    """Короткое сообщение и код 1 вместо трейсбека `no such table`.
+
+    Проверяются все миграции пакета, а не одна таблица: база, доехавшая до
+    середины списка, обязана останавливать команду так же, как совсем пустая, -
+    см. spool/migrate.py.
+    """
+    from spool.migrate import ensure_schema
 
     try:
         await ensure_schema(conn)
     except RuntimeError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
+
+
+def _check_schema_on_start() -> None:
+    """Та же проверка для команд, которые сами не async: входы сервиса.
+
+    Соединение открывает сама, потому что коллектор, воркеры и сетевые входы
+    до старта своего цикла (или чужого сервера - uvicorn, MCP SDK) базы не
+    касаются. Своя копия ensure_schema внутри них остаётся - она страхует
+    вызовы мимо CLI, - но человеку в терминале и в логе контейнера отказ
+    полагается видеть одной строкой, а не трейсбеком. У `spool mcp --stdio`
+    это ещё и единственный шанс объясниться: stdout там занят протоколом.
+    """
+    from spool.db import connect
+
+    async def _run() -> None:
+        async with connect() as conn:
+            await _check_schema(conn)
+
+    asyncio.run(_run())
 
 
 @app.command()
@@ -70,6 +94,7 @@ def collect() -> None:
     from spool.collector import run_all
 
     _setup_logging()
+    _check_schema_on_start()
     asyncio.run(run_all())
 
 
@@ -79,6 +104,7 @@ def outbox() -> None:
     from spool.outbox.worker import run
 
     _setup_logging()
+    _check_schema_on_start()
     asyncio.run(run())
 
 
@@ -88,6 +114,7 @@ def media() -> None:
     from spool.media.worker import run
 
     _setup_logging()
+    _check_schema_on_start()
     asyncio.run(run())
 
 
@@ -136,6 +163,11 @@ def api() -> None:
     except RuntimeError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
+
+    # Схему проверяем до uvicorn по той же причине: из lifespan отказ приезжает
+    # трейсбеком с кодом 3, а «накачены не все миграции» человек должен прочесть
+    # одной строкой - и в терминале, и в логе контейнера.
+    _check_schema_on_start()
 
     # По умолчанию uvicorn идёт с proxy_headers=True и forwarded_allow_ips=
     # 127.0.0.1, то есть переписывает scope["client"] из X-Forwarded-For, если
@@ -190,6 +222,11 @@ def mcp(
     # конфиг. Иначе --stdio нечем было бы перебить SPOOL_MCP_HTTP=true.
     use_http = settings.mcp_http if http is None else http
     if not use_http:
+        # Схему проверяем здесь, до запуска транспорта: у stdio объясниться
+        # потом уже негде - канал протокола это stdout, и посторонние строки в
+        # нём рвут связь с клиентом. У --http ту же проверку делает run_http
+        # вместе с остальными стартовыми, поэтому здесь она только для stdio.
+        _check_schema_on_start()
         # Логирование намеренно не настраиваем: у stdio канал протокола - это
         # stdout, и посторонние строки в нём ломают связь с клиентом.
         main()
@@ -247,27 +284,6 @@ def tail(chat_id: int, limit: int = 20) -> None:
 
 keys_app = typer.Typer(help="Ключи интеграций: выпуск, список, отзыв.")
 app.add_typer(keys_app, name="keys")
-
-
-def _run_keys_command(action) -> None:
-    """Крутит корутину команды keys и переводит отсутствие таблицы в внятный отказ.
-
-    Без этого `spool keys` на базе без миграции 005 отвечал бы трейсбеком
-    `no such table`, из которого не следует, что делать.
-    """
-    import aiosqlite
-
-    try:
-        asyncio.run(action())
-    except aiosqlite.OperationalError as exc:
-        if "no such table: integration_keys" not in str(exc):
-            raise
-        typer.echo(
-            "В базе нет таблицы integration_keys: миграции не накачены. "
-            "Выполните `spool migrate`.",
-            err=True,
-        )
-        raise typer.Exit(code=1) from exc
 
 
 def _format_key_time(value: str | None) -> str:
@@ -345,7 +361,7 @@ def keys_list() -> None:
                 err=True,
             )
 
-    _run_keys_command(_run)
+    asyncio.run(_run())
 
 
 @keys_app.command("add")
@@ -389,7 +405,7 @@ def keys_add(
         )
         typer.echo(f"Передавать в заголовке {TOKEN_HEADER}.")
 
-    _run_keys_command(_run)
+    asyncio.run(_run())
 
 
 @keys_app.command("revoke")
@@ -445,7 +461,7 @@ def keys_revoke(
             )
         raise typer.Exit(code=1)
 
-    _run_keys_command(_run)
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":

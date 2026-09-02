@@ -1,5 +1,6 @@
-"""Миграции: накат на непустую базу и повторный прогон."""
+"""Миграции: накат на непустую базу, повторный прогон и стартовая проверка полноты."""
 
+import logging
 import shutil
 from importlib import resources
 from pathlib import Path
@@ -9,8 +10,8 @@ import pytest
 
 from spool import migrate as migrate_module
 from spool.db import connect
-from spool.migrate import migrate
-from tests.conftest import scalar
+from spool.migrate import ensure_schema, migrate
+from tests.conftest import MIGRATIONS_LEFT_UNAPPLIED, scalar
 
 
 def migration_files() -> list[str]:
@@ -306,3 +307,180 @@ async def test_migrate_refuses_missing_migrations_dir(database_file, tmp_path, m
 
     with pytest.raises(migrate_module.MigrationsNotFoundError):
         await migrate()
+
+
+# --- Стартовая проверка полноты схемы ----------------------------------------
+
+
+async def test_ensure_schema_passes_on_fully_migrated_database(migrated):
+    """Полная база стартует как раньше - проверка не должна мешать нормальной работе."""
+    async with connect() as conn:
+        await ensure_schema(conn)
+
+
+async def test_ensure_schema_names_the_migrations_that_are_missing(partially_migrated):
+    """База 001-003 не проходит проверку, и в отказе названы недостающие файлы.
+
+    Раньше смотрели на одну таблицу messages, поэтому такая установка стартовала
+    как ни в чём не бывало и падала позже - на первом запросе к таблице из 004
+    или 005 (#12, #32). Имена файлов в тексте нужны, чтобы по логу контейнера
+    было видно, до какого места дошёл накат.
+    """
+    async with connect() as conn:
+        with pytest.raises(RuntimeError) as excinfo:
+            await ensure_schema(conn)
+
+    text = str(excinfo.value)
+    for name in MIGRATIONS_LEFT_UNAPPLIED:
+        assert name in text, f"в отказе не назван {name}: {text}"
+    assert "spool migrate" in text, "не сказано, что выполнить"
+    # Применённая миграция в списке недостающих - признак того, что печатается
+    # весь ожидаемый список вместо разности, а по такому тексту чинить нечего.
+    assert "001_init.sql" not in text, f"в недостающие попала применённая: {text}"
+
+
+async def test_ensure_schema_refuses_completely_empty_database(database_file):
+    """Совсем пустая база идёт тем же путём, что и недокаченная.
+
+    Отдельной ветки под неё нет намеренно: два текста на одну причину - это два
+    места, где потом разъедутся формулировки.
+    """
+    async with connect() as conn:
+        with pytest.raises(RuntimeError) as excinfo:
+            await ensure_schema(conn)
+
+    assert "001_init.sql" in str(excinfo.value)
+    assert "spool migrate" in str(excinfo.value)
+
+
+async def test_ensure_schema_only_warns_when_database_is_newer_than_package(migrated, caplog):
+    """В базе есть миграция, которой нет в пакете: предупреждение, но не отказ.
+
+    Это откат образа на версию младше базы. Запрещать его нельзя - откат сам по
+    себе обычно уже аварийная мера, и отказом мы отобрали бы последний способ
+    поднять сервис. Но и молчать нельзя: если уехавшая вперёд миграция что-то
+    переименовала, отвалится это позже и без единой подсказки в логе.
+    """
+    async with connect() as conn:
+        await conn.execute("INSERT INTO schema_migrations (name) VALUES ('006_из_будущего.sql')")
+        with caplog.at_level(logging.WARNING, logger="spool.migrate"):
+            await ensure_schema(conn)
+
+    warnings = [record.getMessage() for record in caplog.records]
+    assert any("006_из_будущего.sql" in message for message in warnings), (
+        f"про миграцию из будущего не предупредили: {warnings}"
+    )
+
+
+async def test_migration_from_the_future_does_not_hide_a_missing_one(partially_migrated):
+    """Лишняя миграция в базе не закрывает собой недостающую.
+
+    Сравнение по количеству применённых («в базе столько же, сколько в пакете»)
+    на такой базе оказалось бы зелёным: две лишние ровно компенсируют две
+    недостающие. Поэтому сверяются множества имён, а не длины.
+    """
+    async with connect() as conn:
+        await conn.execute("INSERT INTO schema_migrations (name) VALUES ('006_из_будущего.sql')")
+        await conn.execute("INSERT INTO schema_migrations (name) VALUES ('007_из_будущего.sql')")
+        with pytest.raises(RuntimeError) as excinfo:
+            await ensure_schema(conn)
+
+    for name in MIGRATIONS_LEFT_UNAPPLIED:
+        assert name in str(excinfo.value)
+
+
+async def test_ensure_schema_reports_a_package_built_without_migrations(
+    migrated, tmp_path, monkeypatch
+):
+    """Пустой каталог миграций - поломка упаковки, а не «всё применено».
+
+    Без отдельной ветки ожидаемый список оказался бы пуст, разность - тоже, и
+    проверка бодро пропускала бы любую базу: ровно тот исход, ради которого её
+    и писали, только наизнанку.
+    """
+    empty = tmp_path / "no_migrations"
+    empty.mkdir()
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", empty)
+
+    async with connect() as conn:
+        with pytest.raises(migrate_module.MigrationsNotFoundError) as excinfo:
+            await ensure_schema(conn)
+
+    assert str(empty) in str(excinfo.value), "в тексте ошибки нет пути, где искали миграции"
+
+
+async def test_expected_migrations_come_from_the_package_not_the_working_directory(
+    migrated, tmp_path, monkeypatch
+):
+    """Ожидаемый список берётся из установленного пакета, а не из каталога запуска.
+
+    На этих граблях уже стоял шаг CI: стоит рядом с интерпретатором оказаться
+    каталогу spool/, как sys.path подхватывает его первым и проверка сверяется с
+    деревом репозитория вместо пакета. Путь, посчитанный относительно cwd,
+    ошибается ещё грубее - в контейнере он указывает в никуда. Подкладываем в
+    каталог запуска обманку с лишней миграцией: правильная проверка её не
+    заметит, а считающая путь от cwd потребует накатить 999.
+    """
+    decoy = tmp_path / "spool" / "migrations"
+    decoy.mkdir(parents=True)
+    (decoy / "999_из_каталога_запуска.sql").write_text("SELECT 1;\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    assert migrate_module.MIGRATIONS_DIR.is_absolute(), (
+        "относительный путь к миграциям зависит от каталога запуска"
+    )
+    async with connect() as conn:
+        await ensure_schema(conn)
+
+
+# --- Ни один вход не стартует на недокаченной базе ---------------------------
+
+
+def test_rest_refuses_to_start_on_partially_migrated_database(partially_migrated):
+    """REST падает на старте, в lifespan, а не отвечает пятисотками по запросу."""
+    from fastapi.testclient import TestClient
+
+    from spool.api.app import app
+
+    with pytest.raises(RuntimeError, match="004_admin.sql"), TestClient(app):
+        pass
+
+
+@pytest.mark.parametrize(
+    "command",
+    [["collect"], ["outbox"], ["media"], ["api"], ["mcp"], ["mcp", "--http"]],
+    ids=lambda value: " ".join(value),
+)
+def test_no_entry_point_starts_on_partially_migrated_database(
+    partially_migrated, monkeypatch, command
+):
+    """Коллектор, оба воркера, REST и MCP на обоих транспортах: отказ и код 1.
+
+    Проверка сидит в разных местах (у коллектора и воркеров - в их цикле, у
+    сетевых входов - до запуска чужого сервера), поэтому входы перечислены
+    списком: пропущенный вход - это ровно тот сервис, который снова стартует
+    вполсхемы. Отказ обязан быть одной строкой с именами недостающих файлов -
+    её читают и в терминале, и в логе контейнера.
+    """
+    from typer.testing import CliRunner
+
+    from spool import cli as cli_module
+
+    async def never_runs() -> None:
+        raise AssertionError("вход стартовал на недокаченной базе")
+
+    # Глушим всё, что могло бы реально подняться: при пропаже проверки тест
+    # обязан упасть, а не повиснуть на вечно слушающем сервере.
+    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: None)
+    monkeypatch.setattr("spool.mcp.server.main", lambda: None)
+    monkeypatch.setattr("spool.collector.run_all", never_runs)
+    monkeypatch.setattr("spool.outbox.worker.run", never_runs)
+    monkeypatch.setattr("spool.media.worker.run", never_runs)
+
+    result = CliRunner().invoke(cli_module.app, command)
+
+    assert result.exit_code == 1, result.output
+    for name in MIGRATIONS_LEFT_UNAPPLIED:
+        assert name in result.output, f"в отказе не назван {name}: {result.output}"
+    assert "spool migrate" in result.output
+    assert "Traceback" not in result.output

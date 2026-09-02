@@ -11,7 +11,8 @@ import logging
 
 from spool import repository
 from spool.config import settings
-from spool.db import connect, ensure_schema, transaction
+from spool.db import connect, transaction
+from spool.migrate import ensure_schema
 from spool.sources.base import Source
 from spool.sources.telegram import TelegramBotSource
 from spool.sources.telegram.client import TelegramError
@@ -86,8 +87,9 @@ async def run_source(source: Source) -> None:
     # polling - до poll_timeout секунд простоя для API, MCP и outbox-воркера.
     async with connect() as conn:
         # Проверяем схему до первых запросов, иначе упадём на невнятном
-        # `no such table`. ensure_schema кидает голый RuntimeError, поэтому
-        # заворачиваем его в свой тип прямо у места вызова: так
+        # `no such table` - в том числе на базе с недокаченными миграциями, где
+        # часть таблиц на месте. ensure_schema кидает голый RuntimeError,
+        # поэтому заворачиваем его в свой тип прямо у места вызова: так
         # run_source_forever не придётся ловить все RuntimeError подряд.
         try:
             await ensure_schema(conn)

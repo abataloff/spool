@@ -27,6 +27,7 @@ from spool.auth import (
 )
 from spool.config import settings
 from spool.db import connect
+from spool.migrate import ensure_schema
 
 log = logging.getLogger(__name__)
 
@@ -224,9 +225,19 @@ def run_http(host: str | None = None, port: int | None = None, path: str | None 
     check_network_exposure(host, "MCP", "SPOOL_MCP_HOST")
     # Токен, непредставимый в latin-1, не передать заголовком - см. spool/auth.py.
     check_token_is_transferable()
-    # Ответ лежит в базе, поэтому отдельным вызовом: при пустом SPOOL_API_TOKEN
-    # выпущенные ключи не ограничивают ничего, и сказать об этом надо на старте.
-    asyncio.run(warn_if_keys_are_ignored())
+
+    async def _database_checks() -> None:
+        # Полнота миграций - первым делом: без неё проверка ключей ниже пойдёт
+        # в таблицу, которой может не быть, а сам сервер начнёт отвечать
+        # пятисотками на первом же запросе (#32).
+        async with connect() as conn:
+            await ensure_schema(conn)
+        # Ответ лежит в базе, поэтому отдельным вызовом: при пустом
+        # SPOOL_API_TOKEN выпущенные ключи не ограничивают ничего, и сказать об
+        # этом надо на старте.
+        await warn_if_keys_are_ignored()
+
+    asyncio.run(_database_checks())
 
     log.info("MCP слушает http://%s:%s%s", host, port, path)
     # То же правило, что у REST (см. команду api в spool/cli.py): по умолчанию
