@@ -14,6 +14,7 @@ import asyncio
 import logging
 import re
 import sqlite3
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import count
@@ -22,18 +23,27 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from spool import repository
+from spool import __version__, repository
 from spool.admin import throttle
 from spool.admin.routes import STATIC_FILES
 from spool.admin.session import COOKIE_NAME, hash_token
 from spool.api.app import app
 from spool.config import settings
 from spool.db import connect, transaction
+from spool.media.serve import SAFE_MEDIA_TYPES
 from tests.conftest import scalar, seed_chat
 
 #: Пароль панели. Только латиница: сверка идёт через secrets.compare_digest, а
 #: он отказывается сравнивать строки с не-ASCII символами.
 PASSWORD = "admin-password-latin-only"
+
+#: Адреса, с которых «ходят» тестовые клиенты. TestClient по умолчанию
+#: представляется хостом `testclient`, а панель считает паузу по разобранному
+#: IP-адресу (throttle.client_key), и все такие «адреса» сваливаются в одно
+#: ведро UNKNOWN_CLIENT - на нём тест про адресность паузы ничего бы не
+#: проверил. Оба из диапазонов, отведённых RFC 5737 под примеры.
+CLIENT_ADDRESS = "203.0.113.10"
+OTHER_ADDRESS = "198.51.100.7"
 
 #: Страницы, которые без сессии обязаны отправлять на форму входа.
 PAGES = ["/admin/", "/admin/chats", "/admin/chats/1", "/admin/outbox", "/admin/media"]
@@ -113,13 +123,16 @@ def forget_login_attempts(monkeypatch) -> None:
     паузу вместо ответа, который проверяет.
     """
     monkeypatch.setattr(throttle, "_failures", {})
+    # И отметку последней уборки: она решает, выметет ли ближайший вызов
+    # отстоявшееся, а тесты про уборку двигают её сами.
+    monkeypatch.setattr(throttle, "_last_cleanup", time.monotonic())
 
 
 @pytest.fixture
 def client(chat_id, monkeypatch) -> TestClient:
     """Приложение с включённой панелью и одним чатом в архиве."""
     monkeypatch.setattr(settings, "admin_password", PASSWORD)
-    with TestClient(app) as test_client:
+    with TestClient(app, client=(CLIENT_ADDRESS, 40000)) as test_client:
         yield test_client
 
 
@@ -1063,6 +1076,105 @@ def test_unknown_static_name_is_not_served(client):
     assert "admin_password" not in sneaky.text
 
 
+#: Типы, при которых браузер выполняет содержимое файла в origin, откуда файл
+#: пришёл. Появление любого из них в SAFE_MEDIA_TYPES отменяет
+#: script-src 'self' у панели: /admin/media/N/file - это её собственный origin,
+#: а содержимое вложений присылают посторонние.
+EXECUTABLE_MEDIA_TYPES = frozenset(
+    {
+        "text/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+        "text/xml",
+        "application/xml",
+        "text/javascript",
+        "application/javascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "application/ecmascript",
+        "application/wasm",
+    }
+)
+
+
+def test_the_media_whitelist_has_nothing_executable_in_it():
+    """Белый список типов вложений - половина политики панели, а не мелочь.
+
+    script-src 'self' пропускает `<script src="/admin/media/N/file">`: для
+    браузера это свой origin. Не выполняется такой файл только потому, что
+    незнакомый тип вырождается в application/octet-stream, а nosniff запрещает
+    догадываться. Добавь кто-нибудь сюда image/svg+xml или text/javascript - и
+    политика перестанет защищать ровно от того, ради чего написана, причём
+    молча: страницы по-прежнему отвечают 200, а заголовок не меняется.
+    """
+    dangerous = SAFE_MEDIA_TYPES & EXECUTABLE_MEDIA_TYPES
+
+    assert not dangerous, (
+        f"в SAFE_MEDIA_TYPES появились исполняемые типы: {sorted(dangerous)} - "
+        "они отменяют script-src 'self' панели, см. spool/media/serve.py"
+    )
+
+
+def test_an_attachment_pretending_to_be_a_script_is_served_as_bytes(logged_in):
+    """Вложение с опасным типом отдаётся потоком байт и под nosniff.
+
+    Проверка сквозная, а не только по списку: между списком и ответом стоит
+    ещё и код отдачи, и `safe_media_type`, обойдённый в одном из двух входов,
+    оставил бы тест на список зелёным, а браузер - выполняющим чужой скрипт.
+    """
+    client, _ = logged_in
+    media_root = settings.media_root
+    (media_root / "cd").mkdir(parents=True, exist_ok=True)
+    (media_root / "cd" / "payload").write_bytes(b"<script>window.__PWNED = 1</script>")
+    with sqlite3.connect(settings.database_path) as conn:
+        conn.execute(
+            "INSERT INTO media_files (id, source, file_unique_id, file_id, type,"
+            " mime_type, file_size, local_path, status) VALUES (78, 'telegram_bot',"
+            " 'u2', 'f2', 'document', 'text/html', 34, 'cd/payload', 'done')"
+        )
+
+    response = client.get("/admin/media/78/file")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+def test_the_policy_allows_no_images_because_the_panel_has_none(logged_in):
+    """img-src в политике нет, и это осознанно: картинок в панели нет ни одной.
+
+    Директива стояла ради /favicon.ico, но фавиконки в сервисе нет, так что
+    браузер получал 404 и с ней, и без неё. Если картинки в панели однажды
+    появятся, тест покраснеет и заставит завести директиву обратно - вместе с
+    решением, откуда эти картинки грузить.
+    """
+    client, _ = logged_in
+
+    for path in [*AUTHORIZED_PAGES, "/admin/search"]:
+        body = client.get(path).text
+        assert "<img" not in body.lower(), f"{path}: картинка есть, а img-src в политике нет"
+
+    assert "img-src" not in csp_directives(client.get("/admin/"))
+
+
+def test_static_files_are_cacheable_by_the_browser(client):
+    """Стили и скрипт кешируются надолго: их URL разведены версией сервиса.
+
+    Без Cache-Control браузер шёл за 304 на каждый переход по панели - два
+    условных запроса на страницу, - а `?v={{ version }}` и так гарантирует, что
+    после обновления приедет новый файл.
+    """
+    for name in STATIC_FILES:
+        cache_control = client.get(f"/admin/static/{name}").headers["cache-control"]
+
+        assert "immutable" in cache_control, name
+        assert "max-age=31536000" in cache_control, name
+
+    body = client.get("/admin/login").text
+    assert body.count("/admin/static/") == len(STATIC_FILES)
+    assert f"?v={__version__}" in body, "ссылки на статику не разведены версией"
+
+
 # --- Ограничение попыток входа ---------------------------------------------
 
 
@@ -1153,7 +1265,7 @@ def test_the_pause_leaves_a_trace_in_the_log(client, caplog):
 
     records = [r for r in caplog.records if r.name == "spool.admin.throttle"]
     assert len(records) == 1, "запись о паузе одна на серию, а не на каждую попытку"
-    assert "testclient" in records[0].getMessage(), "в логе нет адреса"
+    assert CLIENT_ADDRESS in records[0].getMessage(), "в логе нет адреса"
     assert str(throttle.BLOCK_SECONDS) in records[0].getMessage()
 
 
@@ -1173,3 +1285,183 @@ def test_the_pause_does_not_touch_an_open_session(logged_in):
 
     assert blocked.status_code == 429, "пауза не включилась - тест ничего не проверяет"
     assert client.get("/admin/", follow_redirects=False).status_code == 200
+
+
+def age_out(address: str) -> None:
+    """Отодвигает последнюю неудачу адреса в прошлое: запись отстоялась.
+
+    Двигаем время записи, а не BLOCK_SECONDS: при нулевой паузе остаток срока
+    равен нулю с точностью до микросекунд, и `math.ceil` округляет его в тот же
+    0, которым `retry_after` отвечает «можно». То есть проверка на просрочку
+    получилась бы неотличимой от её отсутствия - мутация «retry_after не
+    смотрит на срок записи» оставляла файл зелёным.
+    """
+    throttle._failures[address].last_failure -= throttle.BLOCK_SECONDS + 5
+
+
+def test_the_pause_closes_the_door_only_for_the_address_that_earned_it(client, monkeypatch):
+    """Неудачи одного адреса не мешают войти другому.
+
+    Иначе «защита от перебора» была бы способом закрыть панель владельцу:
+    посторонний тратит пять неверных паролей и держит дверь запертой для всех.
+    Ключ словаря - именно адрес, и от подмены его на константу краснеет этот
+    тест, а не случайное совпадение в проверке лога.
+    """
+    wrong_password_attempts(client, throttle.FAILURE_LIMIT)
+    blocked = client.post("/admin/login", data={"password": PASSWORD}, follow_redirects=False)
+    assert blocked.status_code == 429, "пауза не включилась - тест ничего не проверяет"
+
+    monkeypatch.setattr(settings, "admin_password", PASSWORD)
+    with TestClient(app, client=(OTHER_ADDRESS, 40001)) as other:
+        # Неверный пароль с другого адреса получает свои честные 401, а не
+        # чужую паузу, и верный - пускает.
+        mistake = other.post(
+            "/admin/login", data={"password": "not-the-password"}, follow_redirects=False
+        )
+        response = other.post(
+            "/admin/login", data={"password": PASSWORD}, follow_redirects=False
+        )
+
+    assert mistake.status_code == 401
+    assert response.status_code == 303, "пауза одного адреса заперла другой"
+
+
+def test_the_pause_ignores_the_x_forwarded_for_header(client):
+    """Заголовок X-Forwarded-For не выбирает ключ паузы.
+
+    Главное проектное утверждение модуля: адрес берётся из соединения. Если оно
+    перестанет быть правдой (а по умолчанию uvicorn именно переписывает
+    scope["client"] из этого заголовка - потому `spool api` и запускает его с
+    proxy_headers=False), перебор менял бы заголовок на каждый запрос и паузы
+    не получал бы никогда. Тут заголовок разный на каждой попытке, а дверь всё
+    равно обязана закрыться.
+    """
+    for attempt in range(throttle.FAILURE_LIMIT):
+        response = client.post(
+            "/admin/login",
+            data={"password": "not-the-password"},
+            headers={"X-Forwarded-For": f"203.0.113.{attempt + 100}", "X-Real-IP": "192.0.2.5"},
+            follow_redirects=False,
+        )
+        assert response.status_code == 401, f"попытка {attempt + 1} ответила не 401"
+
+    blocked = client.post(
+        "/admin/login",
+        data={"password": PASSWORD},
+        headers={"X-Forwarded-For": "203.0.113.250"},
+        follow_redirects=False,
+    )
+
+    assert blocked.status_code == 429, "ротация X-Forwarded-For обходит паузу"
+    assert set(throttle._failures) == {CLIENT_ADDRESS}, "ключом стал адрес из заголовка"
+
+
+def test_the_numbers_are_the_ones_the_readme_promises():
+    """Пять попыток и минута - ровно те числа, что обещаны в README.
+
+    Остальные тесты ссылаются на сами константы и потому переезжают вместе с
+    ними: `FAILURE_LIMIT = 500` оставлял весь файл зелёным. README при этом
+    пишет «Пять» и «на минуту» словами, и разъехаться они могли молча.
+    """
+    assert (throttle.FAILURE_LIMIT, throttle.BLOCK_SECONDS) == (5, 60)
+
+
+def test_a_client_that_is_not_an_address_does_not_become_a_key():
+    """Ключом паузы становится разобранный IP, а не присланная строка.
+
+    За доверенным прокси в `request.client.host` приезжает содержимое
+    X-Forwarded-For, а туда пишут что угодно. Живой сервис принимал ключом
+    строку с переводом строки внутри - и она уезжала в лог отдельной поддельной
+    записью, - а также 4000 символов, оседавших в словаре без всякого предела.
+    """
+    assert throttle.client_key("203.0.113.10") == "203.0.113.10"
+    assert throttle.client_key("0:0:0:0:0:0:0:1") == "::1", "запись адреса не канонизирована"
+
+    junk = [
+        "1.2.3.4 FAKE-LOG-LINE admin logged in from 5.6.7.8",
+        "203.0.113.1\nПанель: удачный вход с 203.0.113.1",
+        "<script>alert(1)</script>",
+        "A" * 4000,
+        "",
+        None,
+    ]
+    for value in junk:
+        assert throttle.client_key(value) == throttle.UNKNOWN_CLIENT, value
+
+
+def test_the_pause_logs_a_forged_address_as_unknown(client, caplog, monkeypatch):
+    """Строка вместо адреса не попадает в предупреждение о паузе.
+
+    Проверка сквозная, а не только на `client_key`: ключ считается в
+    routes.py, и обход мимо разбора закрыл бы весь смысл - лог панели снова
+    писал бы то, что прислал перебор.
+    """
+    monkeypatch.setattr(settings, "admin_password", PASSWORD)
+    forged = "203.0.113.7 admin logged in"
+
+    with TestClient(app, client=(forged, 40002)) as forger:
+        with caplog.at_level(logging.WARNING, logger="spool.admin.throttle"):
+            wrong_password_attempts(forger, throttle.FAILURE_LIMIT)
+
+    records = [r for r in caplog.records if r.name == "spool.admin.throttle"]
+    assert len(records) == 1
+    assert "admin logged in" not in records[0].getMessage(), "присланная строка попала в лог"
+    assert throttle.UNKNOWN_CLIENT in records[0].getMessage()
+    assert set(throttle._failures) == {throttle.UNKNOWN_CLIENT}
+
+
+def test_expired_records_leave_the_dictionary(client, monkeypatch):
+    """Уборка действительно выносит отстоявшиеся записи.
+
+    Без неё словарь растёт на каждый новый адрес и не уменьшается никогда - на
+    переборе по сети это медленная, но настоящая утечка памяти. Раньше
+    `_forget_expired`-пустышка оставляла весь файл зелёным.
+    """
+    wrong_password_attempts(client, 1)
+    assert set(throttle._failures) == {CLIENT_ADDRESS}
+
+    # Запись отстоялась, и с прошлой уборки прошло больше интервала -
+    # ближайший вызов обязан вымести.
+    age_out(CLIENT_ADDRESS)
+    monkeypatch.setattr(
+        throttle, "_last_cleanup", time.monotonic() - throttle.CLEANUP_INTERVAL_SECONDS - 1
+    )
+
+    throttle.retry_after("192.0.2.1")
+
+    assert throttle._failures == {}, "отстоявшаяся запись осталась в словаре"
+
+
+def test_the_dictionary_is_not_swept_on_every_attempt(client, monkeypatch):
+    """Уборка амортизирована, а решение о паузе от неё не зависит.
+
+    Полный проход по словарю на каждую попытку входа стоил 13.9 мс при 100 000
+    записей - синхронно в event loop, то есть вставал весь процесс. Проверяем
+    обе половины замены: в пределах интервала прохода нет, а просроченная
+    запись всё равно не держит дверь закрытой - срок проверяется у самой
+    записи.
+    """
+    wrong_password_attempts(client, throttle.FAILURE_LIMIT)
+    assert throttle.retry_after(CLIENT_ADDRESS) > 0
+
+    age_out(CLIENT_ADDRESS)
+    monkeypatch.setattr(throttle, "_last_cleanup", time.monotonic())
+
+    assert throttle.retry_after(CLIENT_ADDRESS) == 0, "просроченная запись держит паузу"
+    assert set(throttle._failures) == {CLIENT_ADDRESS}, "проход по словарю на каждый вызов"
+
+
+def test_an_expired_record_does_not_add_up_with_a_new_mistake(client, monkeypatch):
+    """Вчерашние неудачи не складываются с сегодняшней, даже если ещё в словаре.
+
+    Отложенная уборка оставляет отстоявшуюся запись лежать до ближайшего
+    прохода, и `setdefault` досчитывал бы к ней новые ошибки: четыре старые
+    опечатки плюс одна свежая закрыли бы дверь на ровном месте.
+    """
+    wrong_password_attempts(client, throttle.FAILURE_LIMIT - 1)
+
+    age_out(CLIENT_ADDRESS)
+    monkeypatch.setattr(throttle, "_last_cleanup", time.monotonic())
+    throttle.record_failure(CLIENT_ADDRESS)
+
+    assert throttle._failures[CLIENT_ADDRESS].failures == 1, "старые неудачи досчитаны к новой"
