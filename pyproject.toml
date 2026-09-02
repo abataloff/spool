@@ -38,6 +38,10 @@ build-backend = "hatchling.build"
 [tool.hatch.version]
 source = "vcs"
 
+# ВНИМАНИЕ: в пакет обязаны попадать не только .py, но и spool/migrations/*.sql -
+# без них `spool migrate` в установленном пакете накатывать нечего. Локальные тесты
+# этого не заметят (они ставят проект editable, где файлы лежат в дереве репы);
+# ловит только job `package` в CI, который собирает wheel и ставит его в чистый venv.
 [tool.hatch.build.targets.wheel]
 packages = ["spool"]
 

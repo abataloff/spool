@@ -82,14 +82,27 @@ jobs:
           SPOOL_DATABASE_PATH=/tmp/smoke/spool.db /tmp/venv/bin/spool migrate
           /tmp/venv/bin/python - <<'PY'
           import sqlite3, sys
+          from importlib.resources import files
+
+          # Ожидаемый список берём из самого установленного пакета, а не из
+          # захардкоженного перечня: тогда проверка ловит не только «схема не
+          # накатилась вовсе», но и «накатилась не вся» - например, если правка
+          # сборки выборочно потеряет одну миграцию.
+          expected = {p.name for p in files("spool").joinpath("migrations").iterdir()
+                      if p.name.endswith(".sql")}
+          if not expected:
+              sys.exit("в установленном пакете нет ни одной миграции")
 
           conn = sqlite3.connect("/tmp/smoke/spool.db")
           tables = {row[0] for row in conn.execute(
               "SELECT name FROM sqlite_master WHERE type = 'table'"
           )}
-          applied = [row[0] for row in conn.execute("SELECT name FROM schema_migrations")]
-          missing = {"messages", "chats", "outbox", "media_files"} - tables
-          if missing or not applied:
-              sys.exit(f"схема не накатилась: нет таблиц {missing or '-'}, применено {applied}")
+          applied = {row[0] for row in conn.execute("SELECT name FROM schema_migrations")}
+          missing_tables = {"messages", "chats", "outbox", "media_files"} - tables
+          if missing_tables:
+              sys.exit(f"схема не накатилась: нет таблиц {missing_tables}")
+          if applied != expected:
+              sys.exit(f"применены не все миграции: не хватает {expected - applied}, "
+                       f"лишние {applied - expected}")
           print(f"схема на месте, применено миграций: {len(applied)}")
           PY
