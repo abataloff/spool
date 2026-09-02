@@ -6,10 +6,16 @@ MCP, - а не через token_is_valid напрямую: правило дос
 """
 
 import asyncio
+import logging
+import os
+import shutil
 import socket
+import sqlite3
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import aiosqlite
 import httpx
 import pytest
 import uvicorn
@@ -18,9 +24,11 @@ from typer.testing import CliRunner
 
 from spool import auth, repository
 from spool import cli as cli_module
+from spool import db as db_module
+from spool import migrate as migrate_module
 from spool.api.app import app
 from spool.config import settings
-from spool.db import connect, transaction
+from spool.db import connect, from_db_time, transaction
 from spool.mcp.server import build_http_app
 from spool.migrate import migrate
 from tests.conftest import API_TOKEN, scalar, seed_chat
@@ -47,6 +55,66 @@ def read_key(key_id: int) -> dict:
         return next(row for row in rows if row["id"] == key_id)
 
     return asyncio.run(_run())
+
+
+def all_keys() -> list[dict]:
+    async def _run() -> list[dict]:
+        async with connect() as conn:
+            return await repository.list_integration_keys(conn)
+
+    return asyncio.run(_run())
+
+
+def key_line(listing: str, name: str) -> str:
+    """Строка `keys list` про конкретный ключ.
+
+    Проверять весь вывод целиком - тот самый способ получить ложную зелень:
+    слово из имени одного ключа закрывает собой колонку состояния другого.
+    """
+    return next(line for line in listing.splitlines() if line.endswith(name))
+
+
+@pytest.fixture
+def database_without_keys_table(database_file, tmp_path, monkeypatch) -> str:
+    """База, накаченная миграциями 001-004: сервис обновили, `spool migrate` - нет.
+
+    Главный сценарий совместимости этого PR, и попадает он не в _check_schema
+    (тот срабатывает только на совсем пустой базе, где нет и messages), а в
+    _run_keys_command и в фолбэк проверки доступа.
+    """
+    all_migrations = migrate_module.MIGRATIONS_DIR
+    before_keys = tmp_path / "migrations_before_keys"
+    before_keys.mkdir()
+    for path in all_migrations.glob("*.sql"):
+        if path.name.startswith("005_"):
+            continue
+        shutil.copy(path, before_keys)
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", before_keys)
+    asyncio.run(migrate())
+    # Именно setattr, а не monkeypatch.undo(): undo откатил бы заодно подмену
+    # пути к базе из фикстуры database_file - тест уехал бы на боевой файл.
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", all_migrations)
+    return database_file
+
+
+@pytest.fixture
+def tokyo_timezone():
+    """Зона машины, заведомо не совпадающая с UTC и без перевода часов.
+
+    Нужна там, где проверяется перевод времени в местную зону: на машине с
+    TZ=UTC такая проверка зелёная при любом коде и ничего не значит.
+    """
+    previous = os.environ.get("TZ")
+    os.environ["TZ"] = "Asia/Tokyo"
+    time.tzset()
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
 
 
 @pytest.fixture
@@ -257,6 +325,159 @@ def test_rejected_key_is_not_recorded(client):
     assert read_key(row["id"])["last_used_at"] is None
 
 
+def test_busy_database_does_not_break_authorization(client, database_file, monkeypatch, caplog):
+    """Занятая база не превращает годный ключ в 500.
+
+    Отметка идёт под BEGIN IMMEDIATE, и ровно так же базу держит коллектор или
+    воркер. Раньше `database is locked` уходил наверх из проверки: запрос с
+    ключом получал 500, а запрос с SPOOL_API_TOKEN в тот же момент - 200, то
+    есть переезд интеграции на ключ делал её менее живучей - из-за справочной
+    записи «когда последний раз ходили».
+    """
+    value, row = issue("интеграция при занятой базе")
+
+    # Общий busy_timeout ставим заведомо большим: отметка обязана не ждать его
+    # вовсе. С ожиданием ответ на живом сервисе занимал 10.7 секунды - формально
+    # 200, практически недоступность из-за справочной записи.
+    monkeypatch.setattr(
+        db_module,
+        "PRAGMAS",
+        tuple(
+            "PRAGMA busy_timeout = 5000" if "busy_timeout" in pragma else pragma
+            for pragma in db_module.PRAGMAS
+        ),
+    )
+    holder = sqlite3.connect(database_file)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        with caplog.at_level(logging.WARNING, logger="spool.auth"):
+            started = time.monotonic()
+            assert get_chats(client, value).status_code == 200
+            elapsed = time.monotonic() - started
+        # Тот же момент, тот же занятый файл - конфиговый токен тоже работает.
+        assert get_chats(client, API_TOKEN).status_code == 200
+    finally:
+        holder.rollback()
+        holder.close()
+
+    assert elapsed < 2, f"запрос ждал освобождения базы: {elapsed:.1f} с"
+
+    # Пожертвовали именно отметкой, и молчать об этом не стали.
+    assert read_key(row["id"])["last_used_at"] is None
+    assert "Не удалось отметить использование" in caplog.text
+
+
+def test_marking_failure_does_not_close_access(client, monkeypatch):
+    """Любая ошибка записи отметки - не повод отказать в доступе.
+
+    Отдельно от занятой базы: там проверяется живой `database is locked`, здесь -
+    что решение о доступе вообще не зависит от исхода служебной записи.
+    """
+    value, _ = issue("интеграция с несчастливой отметкой")
+
+    async def failing(conn, key_id, remote_addr=None):
+        raise aiosqlite.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(repository, "mark_integration_key_used", failing)
+
+    assert get_chats(client, value).status_code == 200
+
+
+def test_lookup_errors_are_not_swallowed(client, monkeypatch):
+    """Поломка базы обязана быть видной, а не превращаться в тихий отказ.
+
+    «Ключей ещё нет» и «база испорчена» лечатся по-разному, и второе нельзя
+    разменивать на 401: его тогда никто не заметит.
+    """
+    async def broken(conn, key_hash):
+        raise aiosqlite.OperationalError("database disk image is malformed")
+
+    monkeypatch.setattr(repository, "get_live_integration_key", broken)
+
+    with pytest.raises(aiosqlite.OperationalError):
+        get_chats(client, "not-a-key")
+
+
+def test_missing_other_table_is_not_taken_for_missing_keys(client, monkeypatch):
+    """«no such table» про чужую таблицу - не повод понижать доступ.
+
+    Подстрока без имени таблицы матчила любую отсутствующую: поломка чужой
+    части схемы молча уходила на SPOOL_API_TOKEN и писала в лог заведомо ложное
+    «нет таблицы integration_keys».
+    """
+    monkeypatch.setattr(auth, "_missing_table_reported", False)
+
+    async def broken(conn, key_hash):
+        raise aiosqlite.OperationalError("no such table: messages")
+
+    monkeypatch.setattr(repository, "get_live_integration_key", broken)
+
+    with pytest.raises(aiosqlite.OperationalError):
+        get_chats(client, "not-a-key")
+
+
+def test_hash_is_rechecked_after_the_query(client, monkeypatch):
+    """Сверка хеша после выборки - страховка на случай, если SQL станет нестрогим.
+
+    Подсовываем выборку, которая возвращает чужую строку (так повёл бы себя
+    поиск по префиксу или сравнение с другой collation): доступ всё равно
+    должен быть закрыт.
+    """
+    issue("настоящая интеграция")
+    real = repository.get_live_integration_key
+
+    async def lax(conn, key_hash):
+        del key_hash
+        return (await repository.list_integration_keys(conn))[0]
+
+    monkeypatch.setattr(repository, "get_live_integration_key", lax)
+    assert get_chats(client, "0" * 64).status_code == 401
+
+    # Сама выборка при этом рабочая - отказ именно от сверки хешей.
+    monkeypatch.setattr(repository, "get_live_integration_key", real)
+
+
+def test_expiry_boundary_is_exclusive(client, monkeypatch):
+    """Ключ мёртв в ту самую секунду, что записана сроком, а не после неё.
+
+    Время в базе хранится с точностью до секунды, поэтому `>` и `>=` расходятся
+    ровно на эту секунду - и расхождение проверяется только с замороженными
+    часами, иначе тест зелен при любом знаке.
+    """
+    value, row = issue("ключ до секунды")
+    moment = "2026-01-01 00:00:00"
+
+    async def set_expiry() -> None:
+        async with connect() as conn:
+            async with transaction(conn):
+                await conn.execute(
+                    "UPDATE integration_keys SET expires_at = ? WHERE id = ?",
+                    (moment, row["id"]),
+                )
+
+    asyncio.run(set_expiry())
+    monkeypatch.setattr(repository, "now_db_time", lambda: moment)
+
+    assert get_chats(client, value).status_code == 401
+
+
+def test_config_token_does_not_go_to_the_database(client, monkeypatch):
+    """Проверка SPOOL_API_TOKEN не ходит в базу.
+
+    Иначе за ключи платит и тот, кто их не выпускал: открытие соединения с
+    прагмами - около миллисекунды на каждый запрос. Порядок проверок ни на один
+    исход не влияет, поэтому дешёвая идёт первой.
+    """
+    issue("интеграция, которая тут ни при чём")
+
+    def forbidden():
+        raise AssertionError("конфиговый токен не должен ходить в базу")
+
+    monkeypatch.setattr(auth, "connect", forbidden)
+
+    assert get_chats(client, API_TOKEN).status_code == 200
+
+
 # --- Поведение без миграции и без токена -------------------------------------
 
 
@@ -277,6 +498,82 @@ def test_missing_table_falls_back_to_config_token(client, monkeypatch):
 
     assert get_chats(client, API_TOKEN).status_code == 200
     assert get_chats(client, "wrong-secret").status_code == 401
+
+
+def test_missing_table_is_reported_once_per_process(client, monkeypatch, caplog):
+    """Предупреждение пишется один раз за процесс, а не на каждый запрос.
+
+    Проверка идёт на каждом обращении к REST и MCP: без этого лог утонул бы в
+    повторах, и обещание из описания PR перестало бы выполняться.
+    """
+    monkeypatch.setattr(auth, "_missing_table_reported", False)
+
+    async def drop() -> None:
+        async with connect() as conn:
+            await conn.execute("DROP TABLE integration_keys")
+
+    asyncio.run(drop())
+
+    with caplog.at_level(logging.WARNING, logger="spool.auth"):
+        for _ in range(3):
+            assert get_chats(client, "wrong-secret").status_code == 401
+
+    about_table = [
+        record for record in caplog.records if "integration_keys" in record.getMessage()
+    ]
+    assert len(about_table) == 1, f"предупреждений про таблицу: {len(about_table)}"
+
+
+def test_rest_works_on_database_without_migration_005(
+    database_without_keys_table, monkeypatch
+):
+    """Существующая установка после обновления кода: миграции 001-004, 005 нет.
+
+    Обновление сервиса не имеет права отключить работающие интеграции - они
+    все ходят по SPOOL_API_TOKEN, и он обязан продолжать работать.
+    """
+    monkeypatch.setattr(settings, "api_token", API_TOKEN)
+    monkeypatch.setattr(auth, "_missing_table_reported", False)
+
+    with TestClient(app) as test_client:
+        assert get_chats(test_client, API_TOKEN).status_code == 200
+        assert get_chats(test_client, "wrong-secret").status_code == 401
+
+
+def test_startup_warns_that_keys_are_ignored_without_config_token(
+    chat_id, monkeypatch, caplog
+):
+    """Пустой SPOOL_API_TOKEN при выпущенных ключах - состояние, о котором надо сказать.
+
+    Режим без авторизации законен (дальше loopback с ним не пускают), но
+    выпущенные ключи в нём не ограничивают ничего: проходит и отозванный ключ, и
+    запрос вообще без заголовка. Администратор, убравший общий токен «раз есть
+    ключи», должен узнать об этом из лога, а не из чужого запроса.
+    """
+    monkeypatch.setattr(settings, "api_token", "")
+    issue("бухгалтерия")
+    revoked_value, revoked_row = issue("рассылка")
+    revoke(revoked_row["id"])
+
+    with caplog.at_level(logging.WARNING, logger="spool.auth"):
+        with TestClient(app) as test_client:
+            # То самое, о чём предупреждаем: проходит и отозванный ключ, и мусор.
+            assert get_chats(test_client, revoked_value).status_code == 200
+            assert get_chats(test_client, "not-a-key").status_code == 200
+
+    assert "не ограничивают ничего" in caplog.text
+    # Считаем только действующие: отозванный и так ничего не значит.
+    assert "выпущено: 1" in caplog.text
+
+
+def test_startup_is_silent_when_the_token_is_set(client, caplog):
+    """Обратная сторона: с заданным токеном предупреждать не о чем."""
+    with caplog.at_level(logging.WARNING, logger="spool.auth"):
+        issue("бухгалтерия")
+        with TestClient(app):
+            pass
+
+    assert "не ограничивают ничего" not in caplog.text
 
 
 def test_key_use_is_recorded_even_without_config_token(chat_id, monkeypatch):
@@ -396,9 +693,11 @@ def test_cli_add_prints_the_value_once_and_stores_only_the_hash(migrated):
     result = CliRunner().invoke(cli_module.app, ["keys", "add", "воркер отчётов"])
 
     assert result.exit_code == 0, result.output
-    value = next(
-        word for word in result.output.split() if len(word) == 64 and word.isalnum()
-    )
+    printed = [word for word in result.output.split() if len(word) == 64 and word.isalnum()]
+    # Именно один: «печатается один раз» - это обещание команды, и вторая
+    # печать того же значения в вывод (в лог, в подсказку) его нарушает.
+    assert len(printed) == 1, f"значение ключа напечатано раз: {len(printed)}"
+    value = printed[0]
     stored = read_key(1)
     assert stored["name"] == "воркер отчётов"
     assert stored["key_hash"] == auth.hash_key(value)
@@ -440,6 +739,7 @@ def test_cli_revoke_marks_the_key_and_reports_unknown_ids(migrated):
     revoked = CliRunner().invoke(cli_module.app, ["keys", "revoke", "1"])
     assert revoked.exit_code == 0, revoked.output
     assert read_key(1)["revoked_at"] is not None
+    assert "SPOOL_API_TOKEN" not in revoked.output
 
     again = CliRunner().invoke(cli_module.app, ["keys", "revoke", "1"])
     assert again.exit_code == 1
@@ -453,14 +753,111 @@ def test_cli_revoke_marks_the_key_and_reports_unknown_ids(migrated):
 
 def test_cli_list_shows_revoked_keys(migrated):
     """Отозванные не прячем: «отозван тогда-то» - и есть ответ на вопрос,
-    почему интеграция перестала ходить."""
-    issue("отозванная")
-    revoke(1)
+    почему интеграция перестала ходить.
+
+    Имя ключа - «бухгалтерия», а не «отозванная»: со вторым `assert "отозван"`
+    выполнялся самим именем, и убранная ветка состояния оставляла тест зелёным.
+    """
+    _, row = issue("бухгалтерия")
+    revoke(row["id"])
+
+    line = key_line(CliRunner().invoke(cli_module.app, ["keys", "list"]).output, "бухгалтерия")
+
+    assert "отозван" in line
+    assert "действует" not in line
+
+
+def test_cli_list_tells_live_expired_and_endless_apart(migrated):
+    """Три состояния - три разных ответа в колонке.
+
+    Ключи названы так, чтобы ни одно имя не содержало слова из состояния:
+    иначе проверка состояния выполняется именем.
+    """
+    issue("аналитика", datetime.now(UTC) - timedelta(days=1))
+    issue("бухгалтерия")
+    issue("рассылка", datetime.now(UTC) + timedelta(days=30))
 
     listing = CliRunner().invoke(cli_module.app, ["keys", "list"]).output
 
-    assert "отозванная" in listing
-    assert "отозван" in listing
+    assert "истёк" in key_line(listing, "аналитика")
+    assert "действует" not in key_line(listing, "аналитика")
+    assert "действует бессрочно" in key_line(listing, "бухгалтерия")
+    assert "действует до" in key_line(listing, "рассылка")
+
+
+def test_cli_list_shows_where_the_key_was_used(client):
+    """В списке видно не только «ходят», но и откуда: без адреса запись «ключ
+    жив» отвечает лишь на половину вопроса."""
+    value, row = issue("бухгалтерия")
+    assert get_chats(client, value).status_code == 200
+
+    line = key_line(CliRunner().invoke(cli_module.app, ["keys", "list"]).output, "бухгалтерия")
+
+    assert read_key(row["id"])["last_used_ip"] in line
+    assert "не использовался" not in line
+
+
+def test_cli_prints_time_in_the_local_zone(migrated, tokyo_timezone):
+    """Время печатается в местной зоне и с её пометкой.
+
+    В UTC без пометки ключ, отозванный в 01:02 по местному времени, показывался
+    как «22:02» вчерашним числом - а по этой же строке читают срок действия.
+    """
+    _, row = issue("бухгалтерия")
+    revoke(row["id"])
+    revoked_at = from_db_time(read_key(row["id"])["revoked_at"])
+
+    line = key_line(CliRunner().invoke(cli_module.app, ["keys", "list"]).output, "бухгалтерия")
+
+    assert f"{revoked_at.astimezone():%d.%m.%Y %H:%M %Z}" in line
+    assert f"{revoked_at:%d.%m.%Y %H:%M}" not in line, "время напечатано в UTC"
+
+
+@pytest.mark.parametrize("name", ["", "   "])
+def test_cli_add_refuses_empty_name(migrated, name):
+    """По имени потом узнают, чей это ключ и можно ли его отзывать; без имени
+    список превращается в набор безымянных префиксов."""
+    result = CliRunner().invoke(cli_module.app, ["keys", "add", name])
+
+    assert result.exit_code == 1
+    assert "Имя ключа" in result.output
+    assert "Traceback" not in result.output
+    assert all_keys() == [], "ключ без имени всё-таки выпустили"
+
+
+def test_cli_revoke_warns_when_the_value_is_also_the_config_token(migrated, monkeypatch):
+    """«Перестаёт работать сразу» бывает неправдой: то же значение, вписанное в
+    SPOOL_API_TOKEN, продолжает пускать - и отзыв обязан об этом сказать."""
+    value, row = issue("бухгалтерия")
+    monkeypatch.setattr(settings, "api_token", value)
+
+    result = CliRunner().invoke(cli_module.app, ["keys", "revoke", str(row["id"])])
+
+    assert result.exit_code == 0, result.output
+    assert "SPOOL_API_TOKEN" in result.output
+    # Значение секрета в вывод при этом не попадает - сверяются хеши.
+    assert value not in result.output
+
+
+def test_cli_list_says_that_keys_are_ignored_without_config_token(migrated, monkeypatch):
+    """При пустом SPOOL_API_TOKEN «действует» в колонке состояния читалось бы как
+    «доступ ограничен этим ключом», чего нет: сервис пускает всех."""
+    monkeypatch.setattr(settings, "api_token", "")
+    issue("бухгалтерия")
+
+    result = CliRunner().invoke(cli_module.app, ["keys", "list"])
+
+    assert result.exit_code == 0, result.output
+    assert "ничего не ограничивают" in result.output
+
+
+def test_cli_list_is_silent_when_the_token_is_set(migrated, monkeypatch):
+    monkeypatch.setattr(settings, "api_token", API_TOKEN)
+    issue("бухгалтерия")
+
+    result = CliRunner().invoke(cli_module.app, ["keys", "list"])
+
+    assert "ничего не ограничивают" not in result.output
 
 
 def test_cli_list_without_keys_explains_how_to_add(migrated):
@@ -471,12 +868,35 @@ def test_cli_list_without_keys_explains_how_to_add(migrated):
 
 
 def test_cli_keys_without_migration_asks_to_migrate(database_file):
-    """На базе без миграций - внятный текст и код 1, а не трейсбек `no such table`."""
+    """На совсем пустой базе - внятный текст и код 1, а не трейсбек `no such table`.
+
+    Здесь срабатывает _check_schema: нет и таблицы messages. Случай с базой
+    001-004 идёт другим путём - см. следующий тест.
+    """
     result = CliRunner().invoke(cli_module.app, ["keys", "list"])
 
     assert result.exit_code == 1
     assert "spool migrate" in result.output
     assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize(
+    "command",
+    [["keys", "list"], ["keys", "add", "бухгалтерия"], ["keys", "revoke", "1"]],
+)
+def test_cli_keys_on_database_without_migration_005(database_without_keys_table, command):
+    """База с миграциями 001-004: пользователь обновил сервис, но не накатил 005.
+
+    Главный сценарий совместимости этого PR, и _check_schema его не ловит -
+    messages на месте. Отвечает _run_keys_command, и ответить он должен
+    подсказкой и кодом 1, а не трейсбеком `no such table`.
+    """
+    result = CliRunner().invoke(cli_module.app, command)
+
+    assert result.exit_code == 1, result.output
+    assert "spool migrate" in result.output
+    assert "integration_keys" in result.output
+    assert not isinstance(result.exception, aiosqlite.OperationalError), result.exception
 
 
 async def test_key_rows_survive_a_second_migrate_run(migrated):
