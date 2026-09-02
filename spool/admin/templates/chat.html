@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% set page = 'chats' %}
+{% block title %}{{ (chat.title if chat else 'Чат') }} - spool{% endblock %}
+{% block content %}
+<h1>{{ chat.title if chat else 'Чат #' ~ chat_id }}</h1>
+<p class="muted" style="margin-top: -0.6rem;">
+  {% if chat %}{{ chat.account }} · {{ chat.type }} · {{ chat.external_chat_id }}{% endif %}
+  · <a href="/admin/chats">ко всем диалогам</a>
+</p>
+
+{% if sent %}<div class="notice ok">Сообщение поставлено в очередь - уйдёт ближайшей отправкой.</div>{% endif %}
+
+<div>
+  {% for message in messages %}
+  <div class="msg {{ 'out' if message.direction == 'out' else 'in' }}">
+    <div class="who">
+      {{ message.sender_first_name or message.sender_username
+         or ('бот' if message.direction == 'out' else 'собеседник') }}
+      · {{ message.sent_at }}
+      {% if message.media_status %}
+        · <span class="pill {{ 'ok' if message.media_status == 'done' else 'warn' }}">
+            вложение: {{ message.media_status }}
+          </span>
+      {% endif %}
+    </div>
+    <div class="text">{{ message.text or '' }}</div>
+  </div>
+  {% else %}
+  <p class="muted">В этом чате пока нет сообщений.</p>
+  {% endfor %}
+</div>
+
+<h2>Написать</h2>
+<form method="post" action="/admin/chats/{{ chat_id }}/send">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <textarea name="text" rows="3" required placeholder="Текст уйдёт человеку от имени бота"></textarea>
+  {# Подтверждение отдельной галочкой: отправка идёт живому человеку, и
+     промах мимо кнопки стоит дороже одного лишнего клика. #}
+  <p>
+    <label><input type="checkbox" name="confirm" value="yes" required>
+      отправить от имени бота{% if chat %} в «{{ chat.title or chat.external_chat_id }}»{% endif %}</label>
+  </p>
+  <button class="primary" type="submit">Отправить</button>
+</form>
+{% endblock %}

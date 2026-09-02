@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% set page = 'chats' %}
+{% block title %}Диалоги - spool{% endblock %}
+{% block content %}
+<h1>Диалоги</h1>
+<div class="filters">
+  <a href="/admin/chats" class="{{ 'active' if not unread }}">Все</a>
+  <a href="/admin/chats?unread=true" class="{{ 'active' if unread }}">С непрочитанным</a>
+</div>
+<div class="table-wrap">
+<table>
+  <tr><th>Чат</th><th>Бот</th><th>Новых</th><th>Последнее сообщение</th><th>Когда</th></tr>
+  {% for chat in chats %}
+  <tr>
+    <td><a href="/admin/chats/{{ chat.id }}">{{ chat.title or chat.external_chat_id }}</a></td>
+    <td class="muted">{{ chat.account }}</td>
+    <td>{% if chat.unread %}<span class="pill warn">{{ chat.unread }}</span>{% endif %}</td>
+    <td class="muted">{{ (chat.last_text or '')[:80] }}</td>
+    <td class="muted">{{ chat.last_message_at or '-' }}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="5" class="muted">Пока ни одного чата.</td></tr>
+  {% endfor %}
+</table>
+</div>
+{% endblock %}

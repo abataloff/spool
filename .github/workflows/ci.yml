@@ -106,3 +106,26 @@ jobs:
                        f"лишние {applied - expected}")
           print(f"схема на месте, применено миграций: {len(applied)}")
           PY
+
+      # Шаблоны панели - такие же не-.py файлы, как миграции, и ровно так же
+      # могут потеряться при правке сборки; миграции однажды не попали в образ,
+      # и сервис молча не работал. Список берём из установленного пакета, а не
+      # из дерева репозитория - проверяется именно то, что уедет в образ.
+      - name: Admin templates in installed package
+        run: |
+          /tmp/venv/bin/python - <<'PY'
+          import sys
+          from importlib.resources import files
+
+          templates = files("spool") / "admin" / "templates"
+          try:
+              names = {p.name for p in templates.iterdir() if p.name.endswith(".html")}
+          except FileNotFoundError:
+              sys.exit("в установленном пакете нет каталога шаблонов панели")
+          if not names:
+              sys.exit("в установленном пакете нет ни одного шаблона панели")
+          required = {"base.html", "login.html", "status.html"}
+          if missing := required - names:
+              sys.exit(f"в пакет не попали шаблоны панели: {missing}")
+          print(f"шаблоны панели на месте: {len(names)}")
+          PY

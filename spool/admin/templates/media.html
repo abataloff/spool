@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% set page = 'media' %}
+{% block title %}Вложения - spool{% endblock %}
+{% block content %}
+<h1>Вложения</h1>
+<div class="filters">
+  <a href="/admin/media" class="{{ 'active' if not status }}">Все</a>
+  {% for name in ['pending', 'downloading', 'done', 'failed', 'skipped'] %}
+  <a href="/admin/media?status={{ name }}" class="{{ 'active' if status == name }}">
+    {{ name }}{% if queues.media.get(name) %} · {{ queues.media[name] }}{% endif %}
+  </a>
+  {% endfor %}
+</div>
+<div class="table-wrap">
+<table>
+  <tr><th>#</th><th>Тип</th><th>Чат</th><th>Размер</th><th>Статус</th><th>Ошибка</th><th></th></tr>
+  {% for row in rows %}
+  <tr>
+    <td class="muted">{{ row.id }}</td>
+    <td>{{ row.type }}</td>
+    <td class="muted">{{ row.chat_title or '-' }}</td>
+    <td class="muted">{{ ((row.file_size or 0) / 1024) | round | int }} КБ</td>
+    <td>
+      <span class="pill {{ 'bad' if row.status == 'failed' else ('ok' if row.status == 'done' else 'warn') }}">
+        {{ row.status }}
+      </span>
+    </td>
+    <td class="muted">{{ (row.last_error or '')[:60] }}</td>
+    <td>
+      {% if row.status == 'failed' %}
+      <form method="post" action="/admin/media/{{ row.id }}/retry" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit">Повторить</button>
+      </form>
+      {% elif row.status == 'done' %}
+      <a href="/admin/media/{{ row.id }}/file">файл</a>
+      {% endif %}
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="7" class="muted">Записей нет.</td></tr>
+  {% endfor %}
+</table>
+</div>
+<p class="muted" style="font-size: 0.85rem;">
+  Повтор берёт последний известный <code>file_id</code>. Если он протух, скачать
+  файл уже нечем - помогает только новая пересылка того же вложения в чат.
+</p>
+{% endblock %}

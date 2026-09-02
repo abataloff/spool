@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% set page = 'outbox' %}
+{% block title %}Исходящие - spool{% endblock %}
+{% block content %}
+<h1>Исходящие</h1>
+<div class="filters">
+  <a href="/admin/outbox" class="{{ 'active' if not status }}">Все</a>
+  {% for name in ['pending', 'sending', 'sent', 'failed'] %}
+  <a href="/admin/outbox?status={{ name }}" class="{{ 'active' if status == name }}">
+    {{ name }}{% if queues.outbox.get(name) %} · {{ queues.outbox[name] }}{% endif %}
+  </a>
+  {% endfor %}
+</div>
+<div class="table-wrap">
+<table>
+  <tr><th>#</th><th>Чат</th><th>Текст</th><th>Статус</th><th>Попыток</th><th>Ошибка</th><th></th></tr>
+  {% for row in rows %}
+  <tr>
+    <td class="muted">{{ row.id }}</td>
+    <td><a href="/admin/chats/{{ row.chat_id }}">{{ row.chat_title or row.external_chat_id }}</a></td>
+    <td>{{ (row.text or '')[:70] }}</td>
+    <td>
+      <span class="pill {{ 'bad' if row.status == 'failed' else ('ok' if row.status == 'sent' else 'warn') }}">
+        {{ row.status }}
+      </span>
+    </td>
+    <td>{{ row.attempts }}</td>
+    <td class="muted">{{ (row.last_error or '')[:60] }}</td>
+    <td>
+      {% if row.status == 'failed' %}
+      <form method="post" action="/admin/outbox/{{ row.id }}/retry" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit">Повторить</button>
+      </form>
+      {% endif %}
+      {% if row.status in ('pending', 'failed') %}
+      <form method="post" action="/admin/outbox/{{ row.id }}/cancel" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit">Снять</button>
+      </form>
+      {% endif %}
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="7" class="muted">Очередь пуста.</td></tr>
+  {% endfor %}
+</table>
+</div>
+<p class="muted" style="font-size: 0.85rem;">
+  Повторить можно только запись в <code>failed</code>: <code>pending</code> и так ждёт
+  очереди, <code>sending</code> держит воркер, а уже отправленное повторять нельзя -
+  это второе сообщение человеку, а не повтор доставки.
+</p>
+{% endblock %}

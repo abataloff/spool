@@ -736,3 +736,210 @@ async def requeue_stale_media(conn: aiosqlite.Connection, lease: timedelta) -> t
         statuses = [row["status"] for row in await cursor.fetchall()]
     failed = sum(1 for status in statuses if status == "failed")
     return len(statuses) - failed, failed
+
+
+# --- Веб-панель -------------------------------------------------------------
+#
+# Запросы, которыми пользуется только админка. Держим их здесь же: правило
+# «весь SQL в одном месте» важнее, чем разделение по потребителям, - иначе
+# схема начнёт расползаться по модулям.
+
+
+async def create_admin_session(
+    conn: aiosqlite.Connection,
+    token_hash: str,
+    csrf_token: str,
+    ttl: timedelta,
+    user_agent: str | None = None,
+    remote_addr: str | None = None,
+) -> None:
+    await conn.execute(
+        "INSERT INTO admin_sessions (token_hash, csrf_token, expires_at, user_agent, remote_addr)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (
+            token_hash,
+            csrf_token,
+            to_db_time(datetime.now(UTC) + ttl),
+            user_agent,
+            remote_addr,
+        ),
+    )
+
+
+async def get_admin_session(
+    conn: aiosqlite.Connection, token_hash: str
+) -> dict[str, Any] | None:
+    """Живая сессия по хешу cookie. Протухшая считается отсутствующей."""
+    async with conn.execute(
+        "SELECT * FROM admin_sessions WHERE token_hash = ? AND expires_at > ?",
+        (token_hash, now_db_time()),
+    ) as cursor:
+        row = await cursor.fetchone()
+    return row_to_dict(row) if row else None
+
+
+async def touch_admin_session(conn: aiosqlite.Connection, token_hash: str) -> None:
+    await conn.execute(
+        "UPDATE admin_sessions SET last_seen_at = ? WHERE token_hash = ?",
+        (now_db_time(), token_hash),
+    )
+
+
+async def delete_admin_session(conn: aiosqlite.Connection, token_hash: str) -> None:
+    await conn.execute("DELETE FROM admin_sessions WHERE token_hash = ?", (token_hash,))
+
+
+async def purge_expired_admin_sessions(conn: aiosqlite.Connection) -> int:
+    """Уборка протухших сессий. Без неё таблица растёт от каждого входа."""
+    cursor = await conn.execute(
+        "DELETE FROM admin_sessions WHERE expires_at <= ?", (now_db_time(),)
+    )
+    return cursor.rowcount
+
+
+async def mark_account_polled(
+    conn: aiosqlite.Connection, account_id: int, error: str | None = None
+) -> None:
+    """Отметка живости источника на витке поллинга.
+
+    Судить о живости по последнему сообщению нельзя: в тихом чате апдейтов нет
+    часами, и остановившийся коллектор выглядел бы так же, как работающий.
+    """
+    await conn.execute(
+        "UPDATE accounts SET last_poll_at = ?, last_error = ? WHERE id = ?",
+        (now_db_time(), error, account_id),
+    )
+
+
+async def account_states(conn: aiosqlite.Connection) -> list[dict[str, Any]]:
+    """Состояние источников: когда отмечался, чем занят, что сломалось."""
+    async with conn.execute(
+        """
+        SELECT a.id, a.label, a.source, a.username, a.enabled,
+               a.last_poll_at, a.last_error,
+               (SELECT COUNT(*) FROM chats c WHERE c.account_id = a.id) AS chats,
+               (SELECT MAX(m.sent_at) FROM messages m WHERE m.account_id = a.id)
+                   AS last_message_at
+        FROM accounts a
+        ORDER BY a.label
+        """
+    ) as cursor:
+        rows = await cursor.fetchall()
+    return [row_to_dict(row) for row in rows]
+
+
+async def queue_summary(conn: aiosqlite.Connection) -> dict[str, dict[str, int]]:
+    """Сводка по очередям: сколько записей в каждом статусе.
+
+    Один запрос на обе таблицы, а не пять счётчиков: сводка тянется на каждое
+    обновление страницы статуса.
+    """
+    result: dict[str, dict[str, int]] = {"outbox": {}, "media": {}}
+    async with conn.execute(
+        """
+        SELECT 'outbox' AS queue, status, COUNT(*) AS count FROM outbox GROUP BY status
+        UNION ALL
+        SELECT 'media' AS queue, status, COUNT(*) AS count FROM media_files GROUP BY status
+        """
+    ) as cursor:
+        for row in await cursor.fetchall():
+            result[row["queue"]][row["status"]] = row["count"]
+    return result
+
+
+async def archive_summary(conn: aiosqlite.Connection) -> dict[str, Any]:
+    """Размер архива: сообщения, чаты, вложения на диске."""
+    async with conn.execute(
+        """
+        SELECT (SELECT COUNT(*) FROM messages) AS messages,
+               (SELECT COUNT(*) FROM chats) AS chats,
+               (SELECT COUNT(*) FROM raw_updates) AS updates,
+               (SELECT MAX(sent_at) FROM messages) AS last_message_at,
+               (SELECT COALESCE(SUM(file_size), 0) FROM media_files WHERE status = 'done')
+                   AS media_bytes
+        """
+    ) as cursor:
+        row = await cursor.fetchone()
+    return row_to_dict(row)
+
+
+async def list_outbox(
+    conn: aiosqlite.Connection, status: str | None = None, limit: int = 100
+) -> list[dict[str, Any]]:
+    """Очередь исходящих с названием чата - в панели нужен не chat_id, а с кем."""
+    async with conn.execute(
+        """
+        SELECT o.*, c.title AS chat_title, c.external_chat_id, a.label AS account
+        FROM outbox o
+        JOIN chats c ON c.id = o.chat_id
+        JOIN accounts a ON a.id = c.account_id
+        WHERE :status IS NULL OR o.status = :status
+        ORDER BY o.id DESC
+        LIMIT :limit
+        """,
+        {"status": status, "limit": limit},
+    ) as cursor:
+        rows = await cursor.fetchall()
+    return [row_to_dict(row) for row in rows]
+
+
+async def retry_outbox(conn: aiosqlite.Connection, outbox_id: int) -> bool:
+    """Возврат записи в очередь руками из панели.
+
+    Только из failed: pending и так ждёт очереди, sending держит воркер (его
+    вызволяет таймаут аренды), а sent повторять нельзя - это второе сообщение
+    человеку, а не повтор доставки.
+    """
+    cursor = await conn.execute(
+        "UPDATE outbox SET status = 'pending', attempts = 0, next_attempt_at = ?,"
+        " last_error = NULL"
+        " WHERE id = ? AND status = 'failed'",
+        (now_db_time(), outbox_id),
+    )
+    return cursor.rowcount > 0
+
+
+async def cancel_outbox(conn: aiosqlite.Connection, outbox_id: int) -> bool:
+    """Снятие записи с отправки. Уже отправленное не трогаем - оно у человека."""
+    # next_attempt_at объявлен NOT NULL, поэтому не обнуляем его, а отодвигаем
+    # смыслом статуса: failed воркер не берёт независимо от срока.
+    cursor = await conn.execute(
+        "UPDATE outbox SET status = 'failed', last_error = 'отменено из панели'"
+        " WHERE id = ? AND status IN ('pending', 'failed')",
+        (outbox_id,),
+    )
+    return cursor.rowcount > 0
+
+
+async def list_media(
+    conn: aiosqlite.Connection, status: str | None = None, limit: int = 100
+) -> list[dict[str, Any]]:
+    async with conn.execute(
+        """
+        SELECT f.*,
+               (SELECT c.title FROM messages m JOIN chats c ON c.id = m.chat_id
+                 WHERE m.media_file_id = f.id ORDER BY m.id DESC LIMIT 1) AS chat_title,
+               (SELECT a.label FROM messages m
+                  JOIN chats c ON c.id = m.chat_id
+                  JOIN accounts a ON a.id = c.account_id
+                 WHERE m.media_file_id = f.id ORDER BY m.id DESC LIMIT 1) AS account
+        FROM media_files f
+        WHERE :status IS NULL OR f.status = :status
+        ORDER BY f.id DESC
+        LIMIT :limit
+        """,
+        {"status": status, "limit": limit},
+    ) as cursor:
+        rows = await cursor.fetchall()
+    return [row_to_dict(row) for row in rows]
+
+
+async def retry_media(conn: aiosqlite.Connection, media_id: int) -> bool:
+    """Повторная попытка выкачки. Из failed - счётчик попыток обнуляется."""
+    cursor = await conn.execute(
+        "UPDATE media_files SET status = 'pending', attempts = 0, next_attempt_at = ?,"
+        " last_error = NULL"
+        " WHERE id = ? AND status = 'failed'",
+        (now_db_time(), media_id),
+    )
+    return cursor.rowcount > 0

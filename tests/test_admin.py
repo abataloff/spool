@@ -1,0 +1,745 @@
+"""Веб-панель: вход по паролю, сессии, CSRF и действия с очередями.
+
+Тесты синхронные: TestClient сам крутит приложение вместе с lifespan, а панель
+живёт на cookie, которые httpx хранит в клиенте, - так проверка ближе к тому,
+что делает браузер, чем прямые вызовы обработчиков.
+
+Главное правило этого файла: у каждого действия проверяется не только код
+ответа, но и состояние базы. Панель умеет писать живым людям от имени бота и
+менять очередь доставки, поэтому «ответил 403, но сообщение всё-таки ушло» -
+ровно тот отказ, который здесь надо ловить.
+"""
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from itertools import count
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from spool import repository
+from spool.admin.session import COOKIE_NAME, hash_token
+from spool.api.app import app
+from spool.config import settings
+from spool.db import connect, transaction
+from tests.conftest import scalar, seed_chat
+
+#: Пароль панели. Только латиница: сверка идёт через secrets.compare_digest, а
+#: он отказывается сравнивать строки с не-ASCII символами.
+PASSWORD = "admin-password-latin-only"
+
+#: Страницы, которые без сессии обязаны отправлять на форму входа.
+PAGES = ["/admin/", "/admin/chats", "/admin/chats/1", "/admin/outbox", "/admin/media"]
+
+#: Страницы, доступные вошедшему. Страница чата проверяется отдельно - ей
+#: нужен id чата из фикстуры.
+AUTHORIZED_PAGES = [
+    "/admin/",
+    "/admin/status-cards",
+    "/admin/chats",
+    "/admin/outbox",
+    "/admin/media",
+]
+
+#: Действия панели - все POST, все меняют состояние, все требуют CSRF-токен.
+ACTIONS = ["send", "outbox-retry", "outbox-cancel", "media-retry"]
+
+
+# --- Работа с базой из синхронного теста -----------------------------------
+
+
+def db_scalar(sql: str, params: Any = ()) -> Any:
+    """Одно значение из базы посреди синхронного теста."""
+
+    async def go() -> Any:
+        async with connect() as conn:
+            return await scalar(conn, sql, params)
+
+    return asyncio.run(go())
+
+
+def db_execute(sql: str, params: Any = ()) -> None:
+    async def go() -> None:
+        async with connect() as conn:
+            async with transaction(conn):
+                await conn.execute(sql, params)
+
+    asyncio.run(go())
+
+
+def outbox_state(outbox_id: int) -> str:
+    """Снимок записи очереди одной строкой - его удобно сравнивать «до/после»."""
+    return db_scalar(
+        "SELECT status || '/' || attempts || '/' || COALESCE(last_error, '-')"
+        " FROM outbox WHERE id = ?",
+        (outbox_id,),
+    )
+
+
+def media_state(media_id: int) -> str:
+    return db_scalar(
+        "SELECT status || '/' || attempts || '/' || COALESCE(last_error, '-')"
+        " FROM media_files WHERE id = ?",
+        (media_id,),
+    )
+
+
+# --- Фикстуры --------------------------------------------------------------
+
+
+@pytest.fixture
+def chat_id(migrated) -> int:
+    async def go() -> int:
+        async with connect() as conn:
+            return (await seed_chat(conn)).chat_id
+
+    return asyncio.run(go())
+
+
+@pytest.fixture
+def client(chat_id, monkeypatch) -> TestClient:
+    """Приложение с включённой панелью и одним чатом в архиве."""
+    monkeypatch.setattr(settings, "admin_password", PASSWORD)
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def disabled_client(chat_id, monkeypatch) -> TestClient:
+    """То же приложение, но SPOOL_ADMIN_PASSWORD пуст - панель выключена."""
+    monkeypatch.setattr(settings, "admin_password", "")
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def login(test_client: TestClient) -> str:
+    """Вход в панель. Возвращает CSRF-токен сессии.
+
+    Токен берём из admin_sessions, а не выкусываем из HTML: в базе это
+    отдельное поле - контракт, на котором держится проверка, - а разметка форм
+    меняется при любом редизайне шаблонов, и регулярка по HTML краснела бы от
+    правки вёрстки. Что шаблон действительно подставляет токен в форму,
+    проверяет отдельный тест ниже.
+    """
+    response = test_client.post(
+        "/admin/login", data={"password": PASSWORD}, follow_redirects=False
+    )
+    assert response.status_code == 303, "вход с верным паролем не удался"
+    return db_scalar(
+        "SELECT csrf_token FROM admin_sessions WHERE token_hash = ?",
+        (hash_token(test_client.cookies[COOKIE_NAME]),),
+    )
+
+
+@pytest.fixture
+def logged_in(client) -> tuple[TestClient, str]:
+    return client, login(client)
+
+
+@pytest.fixture
+def add_outbox(chat_id) -> Callable[..., int]:
+    """Запись в очереди исходящих в нужном статусе.
+
+    Ставим через enqueue_outbox, а статус доводим прямым UPDATE: очередь сама
+    статусы не раздаёт, их проставляет воркер, а тестам нужны и те состояния,
+    до которых воркер в тесте не доберётся.
+    """
+    counter = count(1)
+
+    def add(status: str = "pending", attempts: int = 0, last_error: str | None = None) -> int:
+        async def go() -> int:
+            async with connect() as conn:
+                async with transaction(conn):
+                    row = await repository.enqueue_outbox(
+                        conn, chat_id, "привет", f"admin-test-{next(counter)}"
+                    )
+                    await conn.execute(
+                        "UPDATE outbox SET status = ?, attempts = ?, last_error = ? WHERE id = ?",
+                        (status, attempts, last_error, row["id"]),
+                    )
+            return row["id"]
+
+        return asyncio.run(go())
+
+    return add
+
+
+@pytest.fixture
+def add_media(migrated) -> Callable[..., int]:
+    """Запись media_files в нужном статусе - пишем прямо в таблицу."""
+    counter = count(1)
+
+    def add(status: str = "failed", attempts: int = 3, last_error: str | None = "таймаут") -> int:
+        async def go() -> int:
+            async with connect() as conn:
+                async with transaction(conn):
+                    async with conn.execute(
+                        "INSERT INTO media_files"
+                        " (source, file_unique_id, file_id, type, status, attempts, last_error)"
+                        " VALUES ('telegram_bot', ?, 'file-1', 'photo', ?, ?, ?)"
+                        " RETURNING id",
+                        (f"uniq-{next(counter)}", status, attempts, last_error),
+                    ) as cursor:
+                        row = await cursor.fetchone()
+            return row["id"]
+
+        return asyncio.run(go())
+
+    return add
+
+
+@dataclass(frozen=True)
+class Action:
+    """Одно действие панели: куда слать форму, чем и как выглядит состояние в БД."""
+
+    path: str
+    form: dict[str, str]
+    state: Callable[[], Any]
+
+
+@pytest.fixture
+def action(request, chat_id, add_outbox, add_media) -> Action:
+    """Действие панели вместе со способом убедиться, что оно не применилось."""
+    kind = request.param
+    if kind == "send":
+        return Action(
+            path=f"/admin/chats/{chat_id}/send",
+            form={"text": "письмо, которого человек не заказывал", "confirm": "yes"},
+            state=lambda: db_scalar("SELECT COUNT(*) FROM outbox"),
+        )
+    if kind.startswith("outbox-"):
+        outbox_id = add_outbox(status="failed", attempts=3, last_error="сеть недоступна")
+        return Action(
+            path=f"/admin/outbox/{outbox_id}/{kind.removeprefix('outbox-')}",
+            form={},
+            state=lambda: outbox_state(outbox_id),
+        )
+    media_id = add_media(status="failed")
+    return Action(
+        path=f"/admin/media/{media_id}/retry",
+        form={},
+        state=lambda: media_state(media_id),
+    )
+
+
+# --- Вход ------------------------------------------------------------------
+
+
+def test_login_with_correct_password_starts_a_session(client):
+    """Верный пароль обменивается на серверную сессию и cookie к ней.
+
+    Cookie обязана быть HttpOnly и SameSite=strict: панель показывает всю
+    переписку, и ни XSS на странице, ни форма с чужого сайта не должны иметь к
+    ней доступа.
+    """
+    response = client.post(
+        "/admin/login", data={"password": PASSWORD}, follow_redirects=False
+    )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/admin/"
+    assert client.cookies[COOKIE_NAME], "cookie сессии не выставлена"
+    set_cookie = response.headers["set-cookie"].lower()
+    assert "httponly" in set_cookie
+    assert "samesite=strict" in set_cookie
+    assert db_scalar("SELECT COUNT(*) FROM admin_sessions") == 1
+
+
+def test_session_is_stored_as_a_hash_not_as_the_cookie_value(client):
+    """В базе лежит только sha256 от cookie.
+
+    Смысл ровно один: утёкший дамп базы (бэкап, копия на ноутбуке) не должен
+    давать вход в панель - из хеша значение cookie не восстановить.
+    """
+    login(client)
+    cookie = client.cookies[COOKIE_NAME]
+
+    stored = db_scalar("SELECT token_hash FROM admin_sessions")
+
+    assert stored == hash_token(cookie)
+    assert stored != cookie, "в базе лежит само значение cookie"
+    assert cookie not in db_scalar("SELECT GROUP_CONCAT(token_hash) FROM admin_sessions")
+
+
+def test_login_with_wrong_password_gives_nothing(client):
+    """Неверный пароль - 401 без cookie и без записи в admin_sessions."""
+    response = client.post(
+        "/admin/login", data={"password": "not-the-password"}, follow_redirects=False
+    )
+
+    assert response.status_code == 401
+    assert COOKIE_NAME not in client.cookies
+    assert db_scalar("SELECT COUNT(*) FROM admin_sessions") == 0
+
+
+def test_login_page_is_disabled_without_password(disabled_client):
+    """Пустой SPOOL_ADMIN_PASSWORD выключает панель целиком.
+
+    503, а не форма входа: «панель включена, но секрета нет» - состояние, в
+    котором любой, кто дотянулся до порта, читает личную переписку.
+    """
+    response = disabled_client.get("/admin/login")
+
+    assert response.status_code == 503
+    assert "Панель выключена" in response.text
+
+
+def test_login_attempt_is_refused_while_the_panel_is_disabled(disabled_client):
+    """Выключенная панель не проверяет пароль, а отвечает 503 на сам вход."""
+    response = disabled_client.post(
+        "/admin/login", data={"password": PASSWORD}, follow_redirects=False
+    )
+
+    assert response.status_code == 503
+    assert COOKIE_NAME not in disabled_client.cookies
+    assert db_scalar("SELECT COUNT(*) FROM admin_sessions") == 0
+
+
+@pytest.mark.parametrize("configured", [PASSWORD, ""], ids=["password-set", "password-empty"])
+def test_empty_password_never_opens_the_panel(chat_id, monkeypatch, configured):
+    """Пустой пароль не пускает ни при каких настройках.
+
+    Случай, ради которого тест написан, - пустой SPOOL_ADMIN_PASSWORD: без
+    явной проверки в password_matches сверка пустого с пустым дала бы True, и
+    выключенная панель пускала бы кого угодно. Код ответа тут неважен (FastAPI
+    отбивает пустое обязательное поле формы своей валидацией ещё до
+    обработчика), важно, что сессии не появилось.
+    """
+    monkeypatch.setattr(settings, "admin_password", configured)
+
+    with TestClient(app) as test_client:
+        response = test_client.post(
+            "/admin/login", data={"password": ""}, follow_redirects=False
+        )
+
+        assert response.status_code != 303, "пустой пароль пустил в панель"
+        assert COOKIE_NAME not in test_client.cookies
+    assert db_scalar("SELECT COUNT(*) FROM admin_sessions") == 0
+
+
+def test_login_page_sends_an_authorized_visitor_to_the_panel(logged_in):
+    """Вошедшему форма входа не нужна - он идёт на статус."""
+    client, _ = logged_in
+
+    response = client.get("/admin/login", follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/admin/"
+
+
+# --- Доступ без сессии -----------------------------------------------------
+
+
+@pytest.mark.parametrize("path", PAGES)
+def test_pages_send_an_anonymous_visitor_to_login(client, path):
+    """Без cookie сессии страница не отдаётся, а ведёт на форму входа."""
+    response = client.get(path, follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/admin/login"
+
+
+def test_status_cards_answer_401_instead_of_redirecting(client):
+    """Фрагмент для HTMX отвечает кодом, а не редиректом.
+
+    Его тянет таймер уже отрисованной страницы: редирект браузер прошёл бы
+    молча, и в карточки состояния подставилась бы форма входа целиком.
+    """
+    response = client.get("/admin/status-cards", follow_redirects=False)
+
+    assert response.status_code == 401
+
+
+def test_expired_session_sends_back_to_login(logged_in):
+    """Протухшая сессия равна отсутствию сессии.
+
+    Срок правим прямым UPDATE: ждать реальные admin_session_hours в тесте
+    нечем, а проверить надо именно то, что запрос сверяется со сроком, а не
+    только с наличием строки в таблице.
+    """
+    client, _ = logged_in
+    db_execute("UPDATE admin_sessions SET expires_at = '2000-01-01 00:00:00'")
+
+    response = client.get("/admin/", follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/admin/login"
+
+
+@pytest.mark.parametrize("action", ACTIONS, indirect=True)
+def test_actions_without_session_change_nothing(client, action):
+    """Действие без сессии не выполняется, а отправляет на вход."""
+    before = action.state()
+
+    response = client.post(action.path, data=action.form, follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/admin/login"
+    assert action.state() == before, "действие применилось без входа в панель"
+
+
+def test_logout_removes_the_session_from_the_database(logged_in):
+    """Выход убивает сессию на сервере, а не только чистит cookie.
+
+    Разница принципиальная: cookie могла быть уже скопирована, и «забыли на
+    чужом компьютере» лечится только удалением строки из admin_sessions.
+    """
+    client, csrf = logged_in
+
+    response = client.post(
+        "/admin/logout", data={"csrf_token": csrf}, follow_redirects=False
+    )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/admin/login"
+    assert db_scalar("SELECT COUNT(*) FROM admin_sessions") == 0
+    assert COOKIE_NAME not in client.cookies
+    assert client.get("/admin/", follow_redirects=False).status_code == 303
+
+
+def test_logged_out_cookie_no_longer_opens_the_panel(client):
+    """Значение cookie, украденное до выхода, после выхода бесполезно."""
+    csrf = login(client)
+    stolen = client.cookies[COOKIE_NAME]
+    client.post("/admin/logout", data={"csrf_token": csrf}, follow_redirects=False)
+
+    client.cookies.set(COOKIE_NAME, stolen)
+    response = client.get("/admin/", follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/admin/login"
+
+
+# --- Страницы вошедшего ----------------------------------------------------
+
+
+@pytest.mark.parametrize("path", AUTHORIZED_PAGES)
+def test_pages_open_for_a_valid_session(logged_in, path):
+    client, _ = logged_in
+
+    response = client.get(path)
+
+    assert response.status_code == 200, f"{path}: {response.text[:200]}"
+
+
+def test_form_carries_the_csrf_token_of_the_session(logged_in, chat_id):
+    """Токен сессии действительно попадает в форму страницы.
+
+    Отдельным тестом, потому что во всех остальных токен берётся из базы: если
+    шаблон перестанет его подставлять, панель сломается для человека, а тесты,
+    ходящие мимо HTML, этого не заметят.
+    """
+    client, csrf = logged_in
+
+    response = client.get(f"/admin/chats/{chat_id}")
+
+    assert response.status_code == 200
+    assert f'name="csrf_token" value="{csrf}"' in response.text
+
+
+# --- CSRF ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("action", ACTIONS, indirect=True)
+def test_actions_reject_a_form_without_csrf_token(logged_in, action):
+    """Форма без токена отклоняется, и действие не выполняется.
+
+    Проверяется состояние базы, а не только код: смысл защиты не в ответе 403,
+    а в том, что чужая страница не смогла ничего изменить.
+    """
+    client, _ = logged_in
+    before = action.state()
+
+    response = client.post(action.path, data=action.form, follow_redirects=False)
+
+    assert response.status_code == 403
+    assert action.state() == before, "действие применилось без CSRF-токена"
+
+
+@pytest.mark.parametrize("action", ACTIONS, indirect=True)
+def test_actions_reject_the_csrf_token_of_another_session(client, action):
+    """Токен чужой сессии не подходит к этой.
+
+    Токен настоящий, но выданный другому входу: сессия обязана принимать
+    только свой, иначе одного утёкшего токена хватило бы на все сессии сразу.
+    """
+    foreign_csrf = login(client)
+    client.post("/admin/logout", data={"csrf_token": foreign_csrf}, follow_redirects=False)
+    login(client)
+    before = action.state()
+
+    response = client.post(
+        action.path,
+        data={**action.form, "csrf_token": foreign_csrf},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 403
+    assert action.state() == before, "принят CSRF-токен чужой сессии"
+
+
+# --- Отправка сообщения ----------------------------------------------------
+
+
+def test_send_without_confirmation_enqueues_nothing(logged_in, chat_id):
+    """Без галочки подтверждения сообщение в очередь не попадает.
+
+    Отправка идёт живому человеку от имени бота: промах мимо кнопки стоит
+    дороже лишнего клика, и отменить доставленное уже нельзя.
+    """
+    client, csrf = logged_in
+
+    response = client.post(
+        f"/admin/chats/{chat_id}/send",
+        data={"text": "не отправляй это", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 400
+    assert "не подтверждена" in response.text
+    assert db_scalar("SELECT COUNT(*) FROM outbox") == 0
+
+
+def test_send_with_confirmation_enqueues_exactly_one_message(logged_in, chat_id):
+    """Подтверждённая отправка кладёт в очередь ровно одну запись нужному чату."""
+    client, csrf = logged_in
+
+    response = client.post(
+        f"/admin/chats/{chat_id}/send",
+        data={"text": "привет из панели", "csrf_token": csrf, "confirm": "yes"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/admin/chats/{chat_id}?sent=1"
+    assert db_scalar("SELECT COUNT(*) FROM outbox") == 1
+    assert db_scalar("SELECT text FROM outbox") == "привет из панели"
+    assert db_scalar("SELECT chat_id FROM outbox") == chat_id
+    assert db_scalar("SELECT status FROM outbox") == "pending"
+
+
+def test_send_refuses_a_text_longer_than_telegram_allows(logged_in, chat_id):
+    """Слишком длинный текст - 400 с объяснением, а не 500 и не молчаливая
+    запись, которую воркер потом не сможет отправить."""
+    client, csrf = logged_in
+
+    response = client.post(
+        f"/admin/chats/{chat_id}/send",
+        data={"text": "я" * 4097, "csrf_token": csrf, "confirm": "yes"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 400
+    assert db_scalar("SELECT COUNT(*) FROM outbox") == 0
+
+
+# --- Очередь исходящих -----------------------------------------------------
+
+
+def test_retry_returns_a_failed_message_to_the_queue(logged_in, add_outbox):
+    """Повтор из панели возвращает запись в pending и обнуляет счётчик попыток.
+
+    Без обнуления воркер увидел бы исчерпанный лимит и уронил бы её обратно в
+    failed на первой же ошибке - кнопка «повторить» была бы бесполезной.
+    """
+    client, csrf = logged_in
+    outbox_id = add_outbox(status="failed", attempts=5, last_error="сеть недоступна")
+
+    response = client.post(
+        f"/admin/outbox/{outbox_id}/retry", data={"csrf_token": csrf}, follow_redirects=False
+    )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/admin/outbox"
+    assert outbox_state(outbox_id) == "pending/0/-"
+
+
+def test_cancel_takes_a_pending_message_off_the_queue(logged_in, add_outbox):
+    """Отмена снимает запись с отправки и оставляет след, почему она снята."""
+    client, csrf = logged_in
+    outbox_id = add_outbox(status="pending")
+
+    response = client.post(
+        f"/admin/outbox/{outbox_id}/cancel", data={"csrf_token": csrf}, follow_redirects=False
+    )
+
+    assert response.status_code == 303
+    assert db_scalar("SELECT status FROM outbox WHERE id = ?", (outbox_id,)) == "failed"
+    assert "отменено" in db_scalar(
+        "SELECT last_error FROM outbox WHERE id = ?", (outbox_id,)
+    )
+
+
+@pytest.mark.parametrize("action", ["retry", "cancel"])
+def test_actions_refuse_an_already_sent_message(logged_in, add_outbox, action):
+    """Отправленное сообщение не повторяют и не отменяют.
+
+    Оно уже у человека в переписке: повтор был бы вторым сообщением, а не
+    повторной доставкой, а отменять нечего - вернуть отправленное нельзя.
+    Панель обязана ответить 409 «состояние изменилось» и ничего не трогать.
+    """
+    client, csrf = logged_in
+    outbox_id = add_outbox(status="sent", attempts=1)
+    before = outbox_state(outbox_id)
+
+    response = client.post(
+        f"/admin/outbox/{outbox_id}/{action}", data={"csrf_token": csrf}, follow_redirects=False
+    )
+
+    assert response.status_code == 409
+    assert outbox_state(outbox_id) == before, "отправленное сообщение изменено из панели"
+
+
+@pytest.mark.parametrize("status", ["pending", "sending", "sent"])
+def test_retry_refuses_a_message_that_is_not_failed(logged_in, add_outbox, status):
+    """Повтор возможен только из failed: pending и так ждёт очереди, sending
+    держит воркер, sent повторять нельзя."""
+    client, csrf = logged_in
+    outbox_id = add_outbox(status=status, attempts=2)
+    before = outbox_state(outbox_id)
+
+    response = client.post(
+        f"/admin/outbox/{outbox_id}/retry", data={"csrf_token": csrf}, follow_redirects=False
+    )
+
+    assert response.status_code == 409
+    assert outbox_state(outbox_id) == before
+
+
+def test_unknown_queue_action_is_not_invented(logged_in, add_outbox):
+    """Действие берётся из пути, поэтому на неизвестное имя нужен явный отказ."""
+    client, csrf = logged_in
+    outbox_id = add_outbox(status="failed")
+    before = outbox_state(outbox_id)
+
+    response = client.post(
+        f"/admin/outbox/{outbox_id}/purge", data={"csrf_token": csrf}, follow_redirects=False
+    )
+
+    assert response.status_code == 404
+    assert outbox_state(outbox_id) == before
+
+
+# --- Очередь вложений ------------------------------------------------------
+
+
+def test_media_retry_returns_a_failed_file_to_the_queue(logged_in, add_media):
+    """Повтор выкачки: failed возвращается в pending с обнулённым счётчиком."""
+    client, csrf = logged_in
+    media_id = add_media(status="failed", attempts=5, last_error="таймаут")
+
+    response = client.post(
+        f"/admin/media/{media_id}/retry", data={"csrf_token": csrf}, follow_redirects=False
+    )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/admin/media"
+    assert media_state(media_id) == "pending/0/-"
+
+
+@pytest.mark.parametrize("status", ["pending", "downloading", "done", "skipped"])
+def test_media_retry_refuses_a_file_that_is_not_failed(logged_in, add_media, status):
+    """Не-failed запись повтором не трогаем: done уже на диске, downloading
+    держит воркер, а pending и skipped и без панели в нужном состоянии."""
+    client, csrf = logged_in
+    media_id = add_media(status=status, attempts=2)
+    before = media_state(media_id)
+
+    response = client.post(
+        f"/admin/media/{media_id}/retry", data={"csrf_token": csrf}, follow_redirects=False
+    )
+
+    assert response.status_code == 409
+    assert media_state(media_id) == before
+
+
+# --- Найденное ревью тестов: четыре случая, ронявшие панель или обходившие её ---
+
+
+def test_logout_requires_csrf_token(logged_in):
+    """Выход - тоже POST, меняющий состояние: чужая страница не разлогинит.
+
+    Правило «каждый POST с токеном» держать в голове проще, чем список
+    безопасных исключений, а стоит проверка одну строку.
+    """
+    client, _ = logged_in
+
+    response = client.post(
+        "/admin/logout", data={"csrf_token": "чужой"}, follow_redirects=False
+    )
+
+    assert response.status_code == 403
+    assert db_scalar("SELECT COUNT(*) FROM admin_sessions") == 1, "сессия всё же убита"
+
+
+def test_non_ascii_password_is_refused_not_crashed(client, monkeypatch):
+    """Кириллица в пароле - отказ, а не 500.
+
+    secrets.compare_digest для строк требует ASCII и на кириллице бросает
+    TypeError. Через форму пароль присылает кто угодно, так что это была бы
+    пятисотка вместо отказа - и заодно наводка, что сравнение вообще упало.
+    """
+    response = client.post(
+        "/admin/login", data={"password": "пароль-мимо"}, follow_redirects=False
+    )
+
+    assert response.status_code == 401
+    assert db_scalar("SELECT COUNT(*) FROM admin_sessions") == 0
+
+
+def test_non_ascii_password_can_be_used(client, monkeypatch):
+    """С кириллическим SPOOL_ADMIN_PASSWORD вход обязан работать.
+
+    Худший исход прежнего сравнения: такой пароль не пускал никого и никогда -
+    каждая попытка входа падала в 500, включая попытку с верным паролем.
+    """
+    monkeypatch.setattr(settings, "admin_password", "пароль-панели")
+
+    response = client.post(
+        "/admin/login", data={"password": "пароль-панели"}, follow_redirects=False
+    )
+
+    assert response.status_code == 303
+    assert db_scalar("SELECT COUNT(*) FROM admin_sessions") == 1
+
+
+def test_non_ascii_csrf_token_is_refused_not_crashed(logged_in):
+    """Не-ASCII в поле csrf_token - 403, а не 500. Причина та же."""
+    client, _ = logged_in
+
+    response = client.post(
+        "/admin/logout", data={"csrf_token": "токен"}, follow_redirects=False
+    )
+
+    assert response.status_code == 403
+
+
+def test_empty_password_field_shows_the_form_not_json(client):
+    """Пустое поле пароля - снова форма входа, а не голый JSON 422.
+
+    FastAPI считает пустую строку в обязательном поле формы отсутствующей,
+    и человек, нажавший «Войти» вслепую, видел бы техническую ошибку.
+    """
+    response = client.post("/admin/login", data={"password": ""}, follow_redirects=False)
+
+    assert response.status_code == 401
+    assert "Неверный пароль" in response.text
+
+
+def test_session_stops_working_when_the_panel_is_switched_off(logged_in, monkeypatch):
+    """Снятый SPOOL_ADMIN_PASSWORD гасит и уже выданные сессии.
+
+    Сессии живут в базе и переживают перезапуск. Если бы выключение панели
+    проверялось только на форме входа, сервис со снятым паролем считался бы
+    выключенным, а на деле открывался бы по старой cookie до конца её срока.
+    """
+    client, _ = logged_in
+    assert client.get("/admin/", follow_redirects=False).status_code == 200
+
+    monkeypatch.setattr(settings, "admin_password", "")
+
+    response = client.get("/admin/", follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == "/admin/login"

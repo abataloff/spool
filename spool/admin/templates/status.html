@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% set page = 'status' %}
+{% block title %}Статус - spool{% endblock %}
+{% block content %}
+<h1>Статус</h1>
+{# Обновление раз в 10 секунд: чаще незачем, коллектор отмечается на витке
+   опроса, а панель не должна греть базу лишними запросами. #}
+<div data-refresh="/admin/status-cards" data-refresh-seconds="10">
+  {% include "_status_cards.html" %}
+</div>
+{% endblock %}
