@@ -17,6 +17,7 @@ from fastapi.templating import Jinja2Templates
 
 from spool import __version__, repository
 from spool.admin import session as admin_session
+from spool.admin import throttle
 from spool.config import settings
 from spool.db import connect, transaction
 from spool.media.serve import (
@@ -29,6 +30,23 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin", include_in_schema=False)
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+
+#: Стили и скрипт панели. Отдаются файлами, а не инлайном в HTML, чтобы
+#: Content-Security-Policy могла запретить инлайновые скрипты - см.
+#: SECURITY_HEADERS ниже.
+STATIC_DIR = Path(__file__).parent / "static"
+
+#: Что панель готова отдать из static и с каким типом. Явный список, а не
+#: отдача каталога: путь приходит из URL, и перечисление имён закрывает вопрос
+#: обхода каталога («../../data/spool.db») целиком, не полагаясь на нормализацию
+#: пути. Заодно видно, что файлов ровно два, - панель без бандлов и сборки.
+STATIC_FILES = {
+    "panel.css": "text/css; charset=utf-8",
+    # charset обязателен: в файле русские комментарии, и без явной кодировки
+    # браузер вправе разобрать их в своей - в лучшем случае получится мусор в
+    # исходниках, в худшем скрипт не выполнится.
+    "panel.js": "application/javascript; charset=utf-8",
+}
 
 #: Через сколько секунд без отметки источник считается замолчавшим. Три
 #: периода биения: один пропуск бывает от паузы на записи, три подряд означают,
@@ -62,6 +80,44 @@ async def _current_session(request: Request) -> dict | None:
     return await admin_session.load_session(request.cookies.get(admin_session.COOKIE_NAME))
 
 
+#: Content-Security-Policy панели - второй рубеж после автоэкранирования
+#: Jinja2. Экранирование работает, но это единственная защита: любая будущая
+#: правка с `| safe` или своим Markup снимает её молча. С этой политикой такая
+#: правка даёт на странице текст, а не выполненный чужой скрипт.
+#:
+#: Инлайнов на страницах нет намеренно: стили и скрипт вынесены в
+#: /admin/static. Второй возможный путь - nonce на каждый ответ - отвергнут:
+#: код в инлайнах один и тот же на всех страницах, так что nonce пришлось бы
+#: генерировать на каждый ответ и протаскивать в каждый шаблон ради того же
+#: результата, а забытый в одном шаблоне nonce ломал бы страницу молча.
+#: 'unsafe-inline' в script-src не рассматривался вовсе: с ним политика
+#: перестаёт защищать ровно от того, ради чего пишется.
+ADMIN_CSP = "; ".join(
+    [
+        # По умолчанию не разрешено ничего: всё, что панели действительно
+        # нужно, перечислено ниже поимённо, и новый источник придётся дописать
+        # сюда осознанно, а не получить по умолчанию.
+        "default-src 'none'",
+        "script-src 'self'",
+        "style-src 'self'",
+        # Картинок в панели нет, но браузер сам просит /favicon.ico; запрет дал
+        # бы ошибку в консоли на ровном месте.
+        "img-src 'self'",
+        # Единственный запрос из скрипта - обновление блока статуса с
+        # /admin/status-cards.
+        "connect-src 'self'",
+        # Формы панели отправляют сообщения от имени бота и правят очереди:
+        # уводить их action на чужой адрес нельзя.
+        "form-action 'self'",
+        # Без <base> подставленный тег увёл бы все относительные ссылки
+        # страницы на чужой хост.
+        "base-uri 'none'",
+        # То же, что X-Frame-Options ниже, но в современном виде: старый
+        # заголовок оставлен для браузеров, которые ещё не знают frame-ancestors.
+        "frame-ancestors 'none'",
+    ]
+)
+
 #: Заголовки, которые панель ставит на каждый свой ответ.
 #: nosniff - чтобы отданное вложение не «угадывалось» браузером как HTML в
 #: origin панели, где лежит cookie сессии. DENY - панель нечего показывать в
@@ -71,6 +127,7 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": ADMIN_CSP,
 }
 
 
@@ -85,6 +142,20 @@ def _page(request: Request, name: str, session: dict, **context: Any) -> HTMLRes
             **context,
         },
     )
+
+
+@router.get("/static/{name}")
+async def static_file(name: str) -> Response:
+    """Отдаёт стили и скрипт панели.
+
+    Без проверки сессии - и это осознанно: файлы нужны в том числе форме входа,
+    которую видит невошедший, а ничего из архива в них нет, только вёрстка и
+    два десятка строк на обновление блока статуса.
+    """
+    media_type = STATIC_FILES.get(name)
+    if media_type is None:
+        return HTMLResponse("Нет такого файла", status_code=404)
+    return FileResponse(STATIC_DIR / name, media_type=media_type)
 
 
 @router.get("/login")
@@ -110,8 +181,28 @@ async def login(request: Request, password: str = Form("")) -> Response:
         return templates.TemplateResponse(
             request, "disabled.html", {"version": __version__}, status_code=503
         )
+    client = request.client.host if request.client else "?"
+    if wait := throttle.retry_after(client):
+        # Пароль во время паузы не проверяется вовсе - в том числе верный.
+        # Иначе пауза не стоила бы перебору ничего: он продолжал бы слать
+        # варианты и получил бы вход ровно в тот момент, когда угадал. Себя
+        # этим не запереть: пауза короткая, отсчитывается от последней ошибки
+        # и снимается сама, а верный пароль после неё обнуляет счётчик.
+        log.debug("Панель: вход с %s отклонён, пауза ещё %s с", client, wait)
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            {
+                "error": f"Слишком много неудачных попыток, подождите {wait} с",
+                "version": __version__,
+            },
+            status_code=429,
+            # Retry-After - чтобы «когда можно снова» было видно не только
+            # человеку на странице, но и в самом ответе.
+            headers={"Retry-After": str(wait)},
+        )
     if not admin_session.password_matches(password):
-        client = request.client.host if request.client else "?"
+        throttle.record_failure(client)
         log.warning("Панель: неудачный вход с %s", client)
         return templates.TemplateResponse(
             request,
@@ -120,6 +211,10 @@ async def login(request: Request, password: str = Form("")) -> Response:
             status_code=401,
         )
 
+    # Верный пароль снимает накопленные неудачи: иначе четыре опечатки подряд
+    # висели бы до конца паузы и следующая ошибка - уже после входа - закрыла
+    # бы панель тому, кто пароль знает.
+    throttle.record_success(client)
     token, _ = await admin_session.create_session(
         request.headers.get("user-agent"),
         request.client.host if request.client else None,

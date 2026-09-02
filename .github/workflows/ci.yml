@@ -107,11 +107,15 @@ jobs:
           print(f"схема на месте, применено миграций: {len(applied)}")
           PY
 
-      # Шаблоны панели - такие же не-.py файлы, как миграции, и ровно так же
-      # могут потеряться при правке сборки; миграции однажды не попали в образ,
-      # и сервис молча не работал. Список берём из установленного пакета, а не
-      # из дерева репозитория - проверяется именно то, что уедет в образ.
-      - name: Admin templates in installed package
+      # Шаблоны и статика панели - такие же не-.py файлы, как миграции, и ровно
+      # так же могут потеряться при правке сборки; миграции однажды не попали в
+      # образ, и сервис молча не работал. Потеря panel.css и panel.js тише
+      # вдвойне: страницы продолжат отвечать 200, но приедут без вёрстки и без
+      # обновления статуса - Content-Security-Policy панели запрещает инлайн,
+      # так что запасного варианта «стили прямо в HTML» нет. Список берём из
+      # установленного пакета, а не из дерева репозитория - проверяется именно
+      # то, что уедет в образ.
+      - name: Admin templates and static in installed package
         run: |
           # Список ожидаемого снимаем в репозитории, а саму проверку запускаем
           # из /tmp: иначе рядом с интерпретатором оказывается дерево spool/,
@@ -119,6 +123,7 @@ jobs:
           # репозиторий вместо установленного пакета - шаг проверял бы сам себя
           # и проходил даже с пустым каталогом шаблонов в wheel.
           python -c "import pathlib, json; print(json.dumps(sorted(p.name for p in pathlib.Path('spool/admin/templates').iterdir() if p.suffix == '.html')))" > /tmp/expected-templates.json
+          python -c "import pathlib, json; print(json.dumps(sorted(p.name for p in pathlib.Path('spool/admin/static').iterdir() if p.suffix in ('.css', '.js'))))" > /tmp/expected-static.json
           cd /tmp
           /tmp/venv/bin/python - <<'PY'
           import json
@@ -141,4 +146,19 @@ jobs:
           if missing := expected - names:
               sys.exit(f"в пакет не попали шаблоны панели: {missing}")
           print(f"шаблоны панели на месте: {len(names)} из {len(expected)}")
+
+          # Стили и скрипт: без них страница приезжает голым HTML и перестаёт
+          # обновлять статус, а инлайном подстраховаться нельзя - его запрещает
+          # Content-Security-Policy панели.
+          static = files("spool") / "admin" / "static"
+          try:
+              names = {p.name for p in static.iterdir()}
+          except FileNotFoundError:
+              sys.exit("в установленном пакете нет каталога статики панели")
+          expected = set(json.loads(Path("/tmp/expected-static.json").read_text()))
+          if not expected:
+              sys.exit("в репозитории нет ни одного файла статики панели")
+          if missing := expected - names:
+              sys.exit(f"в пакет не попала статика панели: {missing}")
+          print(f"статика панели на месте: {len(expected)} файлов")
           PY

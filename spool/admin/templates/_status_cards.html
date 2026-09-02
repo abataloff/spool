@@ -25,7 +25,7 @@
   </div>
   <div class="card">
     <div class="label">Последнее сообщение</div>
-    <div class="value" style="font-size: 1.05rem;">{{ archive.last_message_at or '-' }}</div>
+    <div class="value stamp">{{ archive.last_message_at or '-' }}</div>
     <div class="note">UTC</div>
   </div>
 </div>
@@ -58,7 +58,7 @@
 </table>
 </div>
 {% if accounts %}
-<p class="muted" style="font-size: 0.85rem;">
+<p class="muted small">
   «Отметился» - время последнего витка опроса Telegram, а не последнего
   сообщения: в тихом чате апдейтов нет часами, и по ним живость не понять.
   «Молчит» - отметки нет дольше полутора минут: процесс остановлен или завис.

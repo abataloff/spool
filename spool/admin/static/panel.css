@@ -1,0 +1,82 @@
+/* Стили панели. Отдельным файлом, а не блоком <style> в base.html: при
+   Content-Security-Policy без 'unsafe-inline' инлайновые стили браузер не
+   применяет, и страница осталась бы голым HTML. По той же причине в шаблонах
+   больше нет атрибутов style=" - то, что раньше правилось точечно, живёт
+   здесь классами (см. хвост файла). */
+:root {
+  color-scheme: light dark;
+  --bg: #fbfbfa; --fg: #1c1c1a; --muted: #6b6b66; --line: #e2e2dd;
+  --card: #ffffff; --accent: #2f6f4f; --warn: #a4560f; --bad: #a02c2c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #17181a; --fg: #e6e6e3; --muted: #9a9a94; --line: #2c2e31;
+    --card: #1e2022; --accent: #6db38b; --warn: #d9903f; --bad: #e0736c;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+header {
+  display: flex; gap: 1.5rem; align-items: baseline; flex-wrap: wrap;
+  padding: 0.9rem 1.5rem; border-bottom: 1px solid var(--line); background: var(--card);
+}
+header .brand { font-weight: 600; letter-spacing: 0.02em; }
+header nav { display: flex; gap: 1.1rem; flex: 1; }
+header a { color: var(--fg); text-decoration: none; padding-bottom: 2px; }
+header a:hover { border-bottom: 2px solid var(--accent); }
+header a.active { border-bottom: 2px solid var(--accent); font-weight: 500; }
+header .meta { color: var(--muted); font-size: 0.85rem; }
+main { padding: 1.5rem; max-width: 1100px; }
+h1 { font-size: 1.25rem; margin: 0 0 1rem; font-weight: 600; }
+h2 { font-size: 1rem; margin: 1.6rem 0 0.6rem; font-weight: 600; }
+.cards { display: grid; gap: 0.9rem; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+  padding: 0.9rem 1rem;
+}
+.card .label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.card .value { font-size: 1.5rem; font-weight: 600; margin-top: 0.2rem; }
+.card .value.stamp { font-size: 1.05rem; }
+.card .note { color: var(--muted); font-size: 0.85rem; margin-top: 0.35rem; }
+table { width: 100%; border-collapse: collapse; margin-top: 0.5rem; }
+th, td { text-align: left; padding: 0.55rem 0.7rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 500; font-size: 0.85rem; }
+tr:hover td { background: color-mix(in srgb, var(--card) 70%, var(--bg)); }
+.pill { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 999px; font-size: 0.8rem; border: 1px solid var(--line); }
+.pill.ok { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+.pill.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+.pill.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, transparent); }
+.muted { color: var(--muted); }
+.filters { display: flex; gap: 0.6rem; margin: 0.8rem 0; flex-wrap: wrap; }
+.filters a { font-size: 0.9rem; text-decoration: none; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0.15rem 0.7rem; }
+.filters a.active { color: var(--fg); border-color: var(--accent); }
+button, input[type=submit] {
+  font: inherit; padding: 0.35rem 0.8rem; border-radius: 7px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--card); color: var(--fg);
+}
+button:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+input[type=text], input[type=password], textarea {
+  font: inherit; width: 100%; padding: 0.5rem 0.6rem; border-radius: 7px;
+  border: 1px solid var(--line); background: var(--bg); color: var(--fg);
+}
+.msg { margin: 0.5rem 0; padding: 0.5rem 0.75rem; border-left: 3px solid var(--line); }
+.msg.in { border-color: var(--line); }
+.msg.out { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.msg .who { font-size: 0.8rem; color: var(--muted); }
+.msg .text { white-space: pre-wrap; word-break: break-word; }
+.notice { padding: 0.6rem 0.8rem; border: 1px solid var(--line); border-radius: 8px; margin-bottom: 1rem; }
+.notice.ok { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.notice.bad { border-color: var(--bad); color: var(--bad); }
+.table-wrap { overflow-x: auto; }
+form.inline { display: inline; }
+
+/* Мелочи, которые раньше стояли атрибутом style= прямо в шаблонах. */
+.small { font-size: 0.85rem; }
+.subtitle { margin-top: -0.6rem; }
+.center-box { max-width: 320px; margin: 12vh auto; }
+.center-box.wide { max-width: 460px; }
+.search-form { max-width: 460px; }

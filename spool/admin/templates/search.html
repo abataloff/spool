@@ -3,7 +3,7 @@
 {% block title %}Поиск - spool{% endblock %}
 {% block content %}
 <h1>Поиск по архиву</h1>
-<form method="get" action="/admin/search" style="max-width: 460px;">
+<form method="get" action="/admin/search" class="search-form">
   <input type="text" name="q" value="{{ query }}" autofocus
          placeholder="Слово или несколько слов">
   <p><button class="primary" type="submit">Искать</button></p>

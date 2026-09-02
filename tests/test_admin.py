@@ -11,6 +11,8 @@
 """
 
 import asyncio
+import logging
+import re
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -21,6 +23,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from spool import repository
+from spool.admin import throttle
+from spool.admin.routes import STATIC_FILES
 from spool.admin.session import COOKIE_NAME, hash_token
 from spool.api.app import app
 from spool.config import settings
@@ -97,6 +101,18 @@ def chat_id(migrated) -> int:
             return (await seed_chat(conn)).chat_id
 
     return asyncio.run(go())
+
+
+@pytest.fixture(autouse=True)
+def forget_login_attempts(monkeypatch) -> None:
+    """Неудачные входы не переезжают из теста в тест.
+
+    Счётчик попыток живёт в памяти процесса, а весь файл идёт одним процессом
+    с одним адресом клиента: без сброса неудачные входы из соседних тестов
+    складывались бы, и первый же тест после пятой такой попытки получал бы
+    паузу вместо ответа, который проверяет.
+    """
+    monkeypatch.setattr(throttle, "_failures", {})
 
 
 @pytest.fixture
@@ -941,3 +957,219 @@ def test_status_marks_a_silent_source_as_stale(logged_in):
     body = client.get("/admin/").text
     assert "работает" in body
     assert "молчит" not in body
+
+
+# --- Content-Security-Policy -----------------------------------------------
+
+
+def csp_directives(response) -> dict[str, list[str]]:
+    """Заголовок политики, разобранный на директивы."""
+    header = response.headers["content-security-policy"]
+    parts = [item.split() for item in header.split(";") if item.strip()]
+    return {directive[0]: directive[1:] for directive in parts}
+
+
+@pytest.mark.parametrize("path", AUTHORIZED_PAGES)
+def test_pages_carry_a_content_security_policy(logged_in, path):
+    """Каждая страница панели отдаётся с политикой, и она не пускает инлайн.
+
+    Политика - второй рубеж после автоэкранирования Jinja2: если экранирование
+    где-то не сработает, вставленный в страницу скрипт всё равно не выполнится.
+    'unsafe-inline' в script-src отменял бы ровно это, поэтому проверяем не
+    наличие заголовка, а его содержимое.
+    """
+    client, _ = logged_in
+
+    directives = csp_directives(client.get(path))
+
+    assert "'unsafe-inline'" not in directives["script-src"], "политика разрешает инлайн"
+    assert "'unsafe-eval'" not in directives["script-src"]
+    assert directives["script-src"] == ["'self'"]
+    assert directives["default-src"] == ["'none'"]
+    assert directives["frame-ancestors"] == ["'none'"]
+
+
+def test_the_login_page_carries_the_policy_too(client):
+    """Страница входа защищена не меньше остальных - на ней вводят пароль."""
+    response = client.get("/admin/login")
+
+    assert "'unsafe-inline'" not in csp_directives(response)["script-src"]
+    assert "<style" not in response.text
+    assert "style=" not in response.text
+
+
+def test_styles_and_script_are_files_not_inline(logged_in, chat_id):
+    """В разметке нет ни <style>, ни инлайнового <script>, ни атрибутов style=.
+
+    Тест ровно на то, чем политика оплачена: инлайн браузер молча не применит,
+    страница поедет вёрсткой или перестанет обновлять статус, а сервер при этом
+    ответит 200 - тестам, которые смотрят только на код ответа, ловить нечего.
+    """
+    client, _ = logged_in
+    inline_script = re.compile(r"<script(?![^>]*\bsrc=)", re.IGNORECASE)
+
+    for path in [*AUTHORIZED_PAGES, "/admin/search", f"/admin/chats/{chat_id}"]:
+        body = client.get(path).text
+        assert "<style" not in body, f"{path}: инлайновые стили"
+        assert "style=" not in body, f"{path}: атрибут style="
+        assert not inline_script.search(body), f"{path}: инлайновый скрипт"
+
+
+def test_static_files_are_served_to_the_browser(client):
+    """Стили и скрипт отдаются, и отдаются без сессии.
+
+    Без сессии - потому что их просит в том числе форма входа, которую видит
+    невошедший: с проверкой страница ввода пароля осталась бы голым HTML.
+    Ничего из архива в этих файлах нет, только вёрстка и обновление статуса.
+    """
+    for name, media_type in STATIC_FILES.items():
+        response = client.get(f"/admin/static/{name}")
+
+        assert response.status_code == 200, name
+        assert response.headers["content-type"] == media_type
+        assert response.content, f"{name} отдан пустым"
+
+
+def test_pages_ask_for_the_files_the_panel_serves(logged_in):
+    """Страница ссылается ровно на те файлы, которые панель умеет отдать.
+
+    Разъехавшиеся имена - молчаливая поломка: сервер отвечает 200, а браузер
+    получает 404 на стили и скрипт и показывает голый HTML, который к тому же
+    перестал обновлять статус.
+    """
+    client, _ = logged_in
+    body = client.get("/admin/").text
+
+    referenced = set(re.findall(r"/admin/static/([^\"?]+)", body))
+
+    assert referenced == set(STATIC_FILES), "страница просит не те файлы"
+    for name in referenced:
+        assert client.get(f"/admin/static/{name}").status_code == 200, name
+
+
+def test_unknown_static_name_is_not_served(client):
+    """Отдаём только перечисленные имена: путь-то приходит из запроса.
+
+    Рядом с пакетом лежат и настройки, и база, и архив вложений, поэтому
+    «отдать файл по имени из URL» без белого списка - способ вынести оттуда
+    что угодно.
+    """
+    assert client.get("/admin/static/panel.txt").status_code == 404
+    assert client.get("/admin/static/routes.py").status_code == 404
+
+    sneaky = client.get("/admin/static/..%2f..%2fconfig.py")
+
+    assert sneaky.status_code == 404
+    assert "admin_password" not in sneaky.text
+
+
+# --- Ограничение попыток входа ---------------------------------------------
+
+
+def wrong_password_attempts(test_client: TestClient, times: int) -> None:
+    """Серия неверных паролей подряд."""
+    for attempt in range(times):
+        response = test_client.post(
+            "/admin/login", data={"password": "not-the-password"}, follow_redirects=False
+        )
+        assert response.status_code == 401, f"попытка {attempt + 1} ответила не 401"
+
+
+def test_a_series_of_wrong_passwords_closes_the_door(client):
+    """После серии неудач адрес получает паузу, и пароль в ней не проверяется.
+
+    Не проверяется в том числе верный: иначе пауза не стоила бы перебору
+    ничего - он продолжал бы слать варианты и вошёл бы ровно в тот момент,
+    когда угадал.
+    """
+    wrong_password_attempts(client, throttle.FAILURE_LIMIT)
+
+    response = client.post(
+        "/admin/login", data={"password": PASSWORD}, follow_redirects=False
+    )
+
+    assert response.status_code == 429
+    assert 0 < int(response.headers["retry-after"]) <= throttle.BLOCK_SECONDS
+    assert COOKIE_NAME not in client.cookies
+    assert db_scalar("SELECT COUNT(*) FROM admin_sessions") == 0
+
+
+def test_the_door_opens_again_when_the_pause_is_over(client, monkeypatch):
+    """Пауза снимается сама, и верный пароль после неё пускает в панель.
+
+    Иначе защита от перебора превратилась бы в способ запереть себя: серия
+    опечаток закрывала бы панель тому, кто пароль знает. Ждать в тесте
+    настоящую минуту нечем, поэтому укорачиваем саму паузу - её срок считается
+    от константы при каждом обращении, так что запись сразу оказывается
+    просроченной.
+    """
+    wrong_password_attempts(client, throttle.FAILURE_LIMIT)
+    blocked = client.post("/admin/login", data={"password": PASSWORD}, follow_redirects=False)
+    assert blocked.status_code == 429
+
+    monkeypatch.setattr(throttle, "BLOCK_SECONDS", 0)
+
+    response = client.post(
+        "/admin/login", data={"password": PASSWORD}, follow_redirects=False
+    )
+
+    assert response.status_code == 303, "пауза не кончилась сама"
+    assert db_scalar("SELECT COUNT(*) FROM admin_sessions") == 1
+
+
+def test_a_successful_login_forgets_earlier_mistakes(client):
+    """Верный пароль обнуляет накопленные неудачи.
+
+    Без этого опечатки висели бы до конца паузы и складывались бы со
+    следующими: человек, только что вошедший, закрыл бы себе панель одной
+    ошибкой при повторном входе.
+    """
+    wrong_password_attempts(client, throttle.FAILURE_LIMIT - 1)
+    login(client)
+
+    wrong_password_attempts(client, throttle.FAILURE_LIMIT - 1)
+    response = client.post(
+        "/admin/login", data={"password": PASSWORD}, follow_redirects=False
+    )
+
+    assert response.status_code == 303, "неудачи до успешного входа не забыты"
+
+
+def test_the_pause_leaves_a_trace_in_the_log(client, caplog):
+    """Начало паузы видно в логе: предупреждение с адресом и сроком.
+
+    Ради этого всё и затевалось: перебор случайного пароля не страшен, но он
+    обязан быть заметен снаружи, а не только счётчиком в памяти процесса.
+    """
+    with caplog.at_level(logging.WARNING, logger="spool.admin.throttle"):
+        wrong_password_attempts(client, throttle.FAILURE_LIMIT)
+        # Стучаться после паузы перебор не перестанет, и лог не должен из этого
+        # стука состоять: запись одна - о том, что дверь закрылась.
+        for _ in range(3):
+            hammering = client.post(
+                "/admin/login", data={"password": "not-the-password"}, follow_redirects=False
+            )
+            assert hammering.status_code == 429
+
+    records = [r for r in caplog.records if r.name == "spool.admin.throttle"]
+    assert len(records) == 1, "запись о паузе одна на серию, а не на каждую попытку"
+    assert "testclient" in records[0].getMessage(), "в логе нет адреса"
+    assert str(throttle.BLOCK_SECONDS) in records[0].getMessage()
+
+
+def test_the_pause_does_not_touch_an_open_session(logged_in):
+    """Неудачные попытки входа не выкидывают того, кто уже работает в панели.
+
+    Пауза стоит только на проверке пароля. Иначе перебор с соседнего адреса (а
+    за reverse proxy адрес у всех один) выгонял бы человека из открытой
+    вкладки - защита от чужого перебора стала бы отказом в обслуживании.
+    """
+    client, _ = logged_in
+
+    wrong_password_attempts(client, throttle.FAILURE_LIMIT)
+    blocked = client.post(
+        "/admin/login", data={"password": PASSWORD}, follow_redirects=False
+    )
+
+    assert blocked.status_code == 429, "пауза не включилась - тест ничего не проверяет"
+    assert client.get("/admin/", follow_redirects=False).status_code == 200

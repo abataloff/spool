@@ -3,7 +3,7 @@
 {% block title %}{{ (chat.title if chat else 'Чат') }} - spool{% endblock %}
 {% block content %}
 <h1>{{ chat.title if chat else 'Чат #' ~ chat_id }}</h1>
-<p class="muted" style="margin-top: -0.6rem;">
+<p class="muted subtitle">
   {% if chat %}{{ chat.account }} · {{ chat.type }} · {{ chat.external_chat_id }}{% endif %}
   · <a href="/admin/chats">ко всем диалогам</a>
 </p>
