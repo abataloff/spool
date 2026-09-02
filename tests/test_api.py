@@ -452,7 +452,7 @@ def test_non_ascii_token_is_refused_not_crashed(client):
     assert response.status_code == 401
 
 
-async def test_non_ascii_secret_in_settings_does_not_break_authorization(monkeypatch):
+async def test_non_ascii_secret_in_settings_does_not_break_authorization(migrated, monkeypatch):
     """Не-ASCII в самом SPOOL_API_TOKEN не роняет проверку.
 
     Этот сценарий страшнее заголовка: там падал один запрос постороннего, а

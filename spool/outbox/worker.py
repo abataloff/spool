@@ -23,7 +23,8 @@ import aiosqlite
 from spool import repository
 from spool.collector import build_sources
 from spool.config import settings
-from spool.db import connect, ensure_schema, now_db_time, to_db_time, transaction
+from spool.db import connect, now_db_time, to_db_time, transaction
+from spool.migrate import ensure_schema
 from spool.models import NormalizedMessage
 from spool.sources.base import Source
 from spool.sources.telegram.client import TelegramError
@@ -324,8 +325,10 @@ async def run() -> None:
         # Соединение одно на весь цикл: отправка идёт вне транзакций, так что
         # долгоживущее соединение ничего не блокирует.
         async with connect() as conn:
-            # Забытый `spool migrate` иначе всплывает невнятным «no such table»
-            # на первом же запросе, да ещё и в вечном цикле перезапусков.
+            # Забытый или недокаченный `spool migrate` иначе всплывает
+            # невнятным «no such table» на первом же запросе, да ещё и в вечном
+            # цикле перезапусков. Дублирует проверку из `spool ...` в cli.py:
+            # эта страхует запуск воркера мимо CLI.
             await ensure_schema(conn)
 
             await _requeue_stale_logged(conn)

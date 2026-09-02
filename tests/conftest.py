@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import shutil
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
@@ -80,6 +81,38 @@ def integration_key_use_throttle() -> Iterator[None]:
 def migrated(database_file: str) -> str:
     """База с накаченной схемой. Синхронная - нужна и sync-тестам API."""
     asyncio.run(migrate())
+    return database_file
+
+
+#: Миграции, которые фикстура partially_migrated намеренно не накатывает.
+#: Список, а не число: тексты отказов проверяются по именам файлов.
+MIGRATIONS_LEFT_UNAPPLIED = ("004_admin.sql", "005_integration_keys.sql")
+
+
+@pytest.fixture
+def partially_migrated(database_file: str, tmp_path, monkeypatch) -> str:
+    """База, докаченная до 003: 004 и 005 не применены.
+
+    Ровно та установка, из-за которой заведены #12 и #32: `spool migrate` в
+    образе отработал не до конца, часть таблиц на месте, - и старая проверка
+    схемы такую базу пропускала, а сервис падал позже, на первом запросе к
+    таблице из новой миграции. Живёт в conftest, потому что нужна и тестам
+    самой проверки, и тестам входов, которые обязаны на ней не стартовать.
+    """
+    from spool import migrate as migrate_module
+
+    all_migrations = migrate_module.MIGRATIONS_DIR
+    partial = tmp_path / "migrations_before_004"
+    partial.mkdir()
+    for path in all_migrations.glob("*.sql"):
+        if path.name in MIGRATIONS_LEFT_UNAPPLIED:
+            continue
+        shutil.copy(path, partial)
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", partial)
+    asyncio.run(migrate())
+    # Именно setattr, а не monkeypatch.undo(): undo откатил бы заодно подмену
+    # пути к базе из фикстуры database_file - тест уехал бы на боевой файл.
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", all_migrations)
     return database_file
 
 

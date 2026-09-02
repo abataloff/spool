@@ -78,9 +78,10 @@ def key_line(listing: str, name: str) -> str:
 def database_without_keys_table(database_file, tmp_path, monkeypatch) -> str:
     """База, накаченная миграциями 001-004: сервис обновили, `spool migrate` - нет.
 
-    Главный сценарий совместимости этого PR, и попадает он не в _check_schema
-    (тот срабатывает только на совсем пустой базе, где нет и messages), а в
-    _run_keys_command и в фолбэк проверки доступа.
+    Раньше эта база была главным сценарием совместимости: проверка на старте
+    смотрела только на таблицу messages и такую установку пропускала. Теперь
+    сверяется весь список миграций пакета, поэтому фикстура проверяет обратное -
+    что на ней не стартует ни один вход и что в отказе назван недостающий файл.
     """
     all_migrations = migrate_module.MIGRATIONS_DIR
     before_keys = tmp_path / "migrations_before_keys"
@@ -398,17 +399,21 @@ def test_lookup_errors_are_not_swallowed(client, monkeypatch):
         get_chats(client, "not-a-key")
 
 
-def test_missing_other_table_is_not_taken_for_missing_keys(client, monkeypatch):
-    """«no such table» про чужую таблицу - не повод понижать доступ.
+@pytest.mark.parametrize(
+    "message", ["no such table: integration_keys", "no such table: messages"]
+)
+def test_missing_table_is_not_swallowed(client, monkeypatch, message):
+    """Отсутствие таблицы больше не понижает доступ до SPOOL_API_TOKEN.
 
-    Подстрока без имени таблицы матчила любую отсутствующую: поломка чужой
-    части схемы молча уходила на SPOOL_API_TOKEN и писала в лог заведомо ложное
-    «нет таблицы integration_keys».
+    В #27 на этот случай был фолбэк, узнававший ошибку sqlite по подстроке. С
+    #32 ни один вход не стартует, пока не накачены все миграции пакета, - и
+    «нет таблицы» на живом сервисе означает уже не «миграцию забыли», а поломку
+    схемы. Её положено видеть, а не разменивать на тихое понижение доступа с
+    объяснением в логе, которое может оказаться и ложным: чужая таблица в этом
+    тексте выглядит ровно так же.
     """
-    monkeypatch.setattr(auth, "_missing_table_reported", False)
-
     async def broken(conn, key_hash):
-        raise aiosqlite.OperationalError("no such table: messages")
+        raise aiosqlite.OperationalError(message)
 
     monkeypatch.setattr(repository, "get_live_integration_key", broken)
 
@@ -481,63 +486,22 @@ def test_config_token_does_not_go_to_the_database(client, monkeypatch):
 # --- Поведение без миграции и без токена -------------------------------------
 
 
-def test_missing_table_falls_back_to_config_token(client, monkeypatch):
-    """Новый код на базе без миграции 005 не отключает работающие интеграции.
-
-    Обещание из #27 - обновление сервиса не имеет права закрыть доступ всем,
-    поэтому при отсутствии таблицы проверка уходит на SPOOL_API_TOKEN, а в лог
-    попадает, что чинить.
-    """
-    monkeypatch.setattr(auth, "_missing_table_reported", False)
-
-    async def drop() -> None:
-        async with connect() as conn:
-            await conn.execute("DROP TABLE integration_keys")
-
-    asyncio.run(drop())
-
-    assert get_chats(client, API_TOKEN).status_code == 200
-    assert get_chats(client, "wrong-secret").status_code == 401
-
-
-def test_missing_table_is_reported_once_per_process(client, monkeypatch, caplog):
-    """Предупреждение пишется один раз за процесс, а не на каждый запрос.
-
-    Проверка идёт на каждом обращении к REST и MCP: без этого лог утонул бы в
-    повторах, и обещание из описания PR перестало бы выполняться.
-    """
-    monkeypatch.setattr(auth, "_missing_table_reported", False)
-
-    async def drop() -> None:
-        async with connect() as conn:
-            await conn.execute("DROP TABLE integration_keys")
-
-    asyncio.run(drop())
-
-    with caplog.at_level(logging.WARNING, logger="spool.auth"):
-        for _ in range(3):
-            assert get_chats(client, "wrong-secret").status_code == 401
-
-    about_table = [
-        record for record in caplog.records if "integration_keys" in record.getMessage()
-    ]
-    assert len(about_table) == 1, f"предупреждений про таблицу: {len(about_table)}"
-
-
-def test_rest_works_on_database_without_migration_005(
+def test_rest_refuses_to_start_on_database_without_migration_005(
     database_without_keys_table, monkeypatch
 ):
     """Существующая установка после обновления кода: миграции 001-004, 005 нет.
 
-    Обновление сервиса не имеет права отключить работающие интеграции - они
-    все ходят по SPOOL_API_TOKEN, и он обязан продолжать работать.
+    В #27 такая база поднималась: проверка доступа уходила на SPOOL_API_TOKEN,
+    и обещание «обновление не отключит работающие интеграции» выполнялось - но
+    ценой сервиса, который работает вполсхемы и падает позже, на первом запросе
+    к новой таблице. С #32 отказ приходит на старте, называет недостающий файл
+    и говорит, что выполнить; интеграции при этом не отключаются, а ждут одной
+    команды.
     """
     monkeypatch.setattr(settings, "api_token", API_TOKEN)
-    monkeypatch.setattr(auth, "_missing_table_reported", False)
 
-    with TestClient(app) as test_client:
-        assert get_chats(test_client, API_TOKEN).status_code == 200
-        assert get_chats(test_client, "wrong-secret").status_code == 401
+    with pytest.raises(RuntimeError, match="005_integration_keys.sql"), TestClient(app):
+        pass
 
 
 def test_startup_warns_that_keys_are_ignored_without_config_token(
@@ -870,8 +834,8 @@ def test_cli_list_without_keys_explains_how_to_add(migrated):
 def test_cli_keys_without_migration_asks_to_migrate(database_file):
     """На совсем пустой базе - внятный текст и код 1, а не трейсбек `no such table`.
 
-    Здесь срабатывает _check_schema: нет и таблицы messages. Случай с базой
-    001-004 идёт другим путём - см. следующий тест.
+    Пустая база и недокаченная (см. следующий тест) идут теперь одним путём -
+    через _check_schema; проверяются обе, потому что раньше вторую он не ловил.
     """
     result = CliRunner().invoke(cli_module.app, ["keys", "list"])
 
@@ -887,15 +851,17 @@ def test_cli_keys_without_migration_asks_to_migrate(database_file):
 def test_cli_keys_on_database_without_migration_005(database_without_keys_table, command):
     """База с миграциями 001-004: пользователь обновил сервис, но не накатил 005.
 
-    Главный сценарий совместимости этого PR, и _check_schema его не ловит -
-    messages на месте. Отвечает _run_keys_command, и ответить он должен
-    подсказкой и кодом 1, а не трейсбеком `no such table`.
+    Раньше эту базу _check_schema пропускал - messages на месте, - и отвечать
+    приходилось отдельной обёрткой вокруг команд keys, узнававшей ошибку sqlite
+    по подстроке. Теперь тот же случай ловит общая проверка схемы, а ответ
+    обязан остаться прежним по сути: подсказка и код 1, а не трейсбек
+    `no such table`, - и в нём должно быть названо, чего именно не хватает.
     """
     result = CliRunner().invoke(cli_module.app, command)
 
     assert result.exit_code == 1, result.output
     assert "spool migrate" in result.output
-    assert "integration_keys" in result.output
+    assert "005_integration_keys.sql" in result.output
     assert not isinstance(result.exception, aiosqlite.OperationalError), result.exception
 
 

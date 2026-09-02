@@ -21,6 +21,7 @@ from spool.auth import (
 from spool.config import settings
 from spool.db import connect
 from spool.media.serve import MediaUnavailableError, resolve_media_file
+from spool.migrate import ensure_schema
 
 logger = logging.getLogger(__name__)
 
@@ -47,16 +48,12 @@ async def lifespan(app: FastAPI):
     check_network_exposure(settings.api_host, "API", "SPOOL_API_HOST")
     check_token_is_transferable()
     # Пула больше нет, прогревать нечего. Вместо этого проверяем на старте, что
-    # база доступна и миграции накачены - иначе первое же обращение упало бы с
-    # невнятной ошибкой про отсутствующую таблицу.
+    # база доступна и миграции накачены все - иначе первое же обращение упало бы
+    # с невнятной ошибкой про отсутствующую таблицу. Проверка общая с
+    # коллектором и воркерами: своя копия «есть ли таблица messages» ловила
+    # только пустую базу и пропускала недокаченные миграции (#32).
     async with connect() as conn:
-        cursor = await conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
-        )
-        if await cursor.fetchone() is None:
-            raise RuntimeError(
-                "В базе нет таблицы messages: выполните `spool migrate` перед запуском API"
-            )
+        await ensure_schema(conn)
     # Отдельно от check_network_exposure, потому что ответ лежит в базе:
     # пустой токен при выпущенных ключах - это «ключи не ограничивают ничего».
     await warn_if_keys_are_ignored()

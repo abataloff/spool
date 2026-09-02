@@ -69,17 +69,6 @@ USE_MARK_INTERVAL = 60.0
 #: которую читает человек глазами, не стоит.
 _use_marked_at: dict[int, float] = {}
 
-#: Текст ошибки sqlite про отсутствующую таблицу ключей. Сравниваем вместе с
-#: именем таблицы, а не по одной подстроке «no such table»: та матчит любую
-#: отсутствующую таблицу, и поломка чужой части схемы молча разменивалась бы
-#: на понижение доступа с заведомо ложным объяснением в логе. Полноту миграций
-#: правильнее проверять на старте (#32) - тогда этот фолбэк уйдёт целиком.
-MISSING_KEYS_TABLE_ERROR = "no such table: integration_keys"
-
-#: Про отсутствующую таблицу предупреждаем один раз за процесс: проверка идёт
-#: на каждом запросе, и без этого лог утонул бы в повторах.
-_missing_table_reported = False
-
 
 def token_required() -> bool:
     """Нужен ли секрет вообще. Пустой SPOOL_API_TOKEN - режим без авторизации."""
@@ -220,35 +209,25 @@ async def _integration_key_is_valid(provided: str, remote_addr: str | None) -> b
     В базу ходим на каждом запросе, ничего не кешируя: иначе отозванный ключ
     продолжал бы работать до перезапуска, а отзыв нужен именно тогда, когда
     ждать перезапуска нельзя.
+
+    Отсутствие таблицы здесь не обрабатывается. В #27 на этот случай был фолбэк
+    «нет integration_keys - работаем по SPOOL_API_TOKEN» с распознаванием ошибки
+    sqlite по подстроке; после #32 ни один вход не стартует, пока не накачены
+    все миграции пакета, так что таблица к первому запросу есть всегда. Ошибка
+    базы теперь означает ровно поломку - и уходит наверх, а не разменивается
+    на тихое понижение доступа.
     """
     key_hash = hash_key(provided)
-    try:
-        async with connect() as conn:
-            key = await repository.get_live_integration_key(conn, key_hash)
-            # Сверка хешей за постоянное время, хотя строку уже нашёл SQL.
-            # Правило проекта - секреты сверяются только так, и здесь оно
-            # страхует от того, что сравнение в SQL однажды станет нестрогим
-            # (другая collation, приведение типов, выборка по префиксу).
-            if key is None or not constant_time_equals(key_hash, key["key_hash"]):
-                return False
-            if _should_mark_use(key["id"]):
-                await _mark_use(conn, key["id"], remote_addr)
-    except aiosqlite.OperationalError as exc:
-        if MISSING_KEYS_TABLE_ERROR not in str(exc):
-            raise
-        # Новый код на базе без миграции 005. Отказать здесь значило бы
-        # отключить работающие интеграции обновлением сервиса - ровно то, чего
-        # мы обещали не делать, - поэтому уходим на SPOOL_API_TOKEN и говорим,
-        # что чинить. Про остальные ошибки базы молчать нельзя: они означают
-        # не «ключей ещё нет», а поломку, и её надо видеть.
-        global _missing_table_reported
-        if not _missing_table_reported:
-            _missing_table_reported = True
-            log.warning(
-                "Нет таблицы integration_keys: ключи интеграций не работают, "
-                "доступ идёт только по SPOOL_API_TOKEN. Выполните `spool migrate`."
-            )
-        return False
+    async with connect() as conn:
+        key = await repository.get_live_integration_key(conn, key_hash)
+        # Сверка хешей за постоянное время, хотя строку уже нашёл SQL.
+        # Правило проекта - секреты сверяются только так, и здесь оно
+        # страхует от того, что сравнение в SQL однажды станет нестрогим
+        # (другая collation, приведение типов, выборка по префиксу).
+        if key is None or not constant_time_equals(key_hash, key["key_hash"]):
+            return False
+        if _should_mark_use(key["id"]):
+            await _mark_use(conn, key["id"], remote_addr)
     return True
 
 
@@ -303,19 +282,15 @@ def check_network_exposure(host: str, service: str, host_env: str) -> None:
 
 
 async def count_live_keys() -> int:
-    """Сколько ключей сейчас действует. Нет таблицы - значит и ключей нет.
+    """Сколько ключей сейчас действует.
 
     Нужна не проверке доступа, а честности состояния: см. warn_if_keys_are_ignored.
-    Отсутствие таблицы здесь - не ошибка: ключи живут в ней одной, и пока её нет,
-    их ровно ноль. Про непринятую миграцию говорит проверка доступа, ей и место.
+    Отсутствие таблицы отдельно не обрабатывается по той же причине, что и в
+    _integration_key_is_valid: вызывается это со старта входа, уже за
+    ensure_schema, - до сюда база с недокаченными миграциями не доезжает.
     """
-    try:
-        async with connect() as conn:
-            return await repository.count_live_integration_keys(conn)
-    except aiosqlite.OperationalError as exc:
-        if MISSING_KEYS_TABLE_ERROR not in str(exc):
-            raise
-        return 0
+    async with connect() as conn:
+        return await repository.count_live_integration_keys(conn)
 
 
 async def warn_if_keys_are_ignored() -> None:

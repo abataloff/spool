@@ -235,7 +235,7 @@ def test_cli_http_refuses_non_latin1_token(monkeypatch):
     assert "Traceback" not in result.output
 
 
-def test_cli_defaults_to_stdio(monkeypatch):
+def test_cli_defaults_to_stdio(migrated, monkeypatch):
     """Без флага и без SPOOL_MCP_HTTP запускается stdio: сеть только по явному выбору."""
     from typer.testing import CliRunner
 
@@ -266,7 +266,7 @@ def test_cli_http_flag_starts_network_transport(monkeypatch):
     assert calls == [("http", {"host": None, "port": 9123, "path": None})]
 
 
-def test_cli_stdio_flag_overrides_config(monkeypatch):
+def test_cli_stdio_flag_overrides_config(migrated, monkeypatch):
     """Явный --stdio сильнее SPOOL_MCP_HTTP=true - иначе флаг нечем перебить."""
     from typer.testing import CliRunner
 
@@ -298,7 +298,7 @@ async def test_non_ascii_token_is_refused_not_crashed(mcp_url):
     assert response.status_code == 401
 
 
-def test_mcp_does_not_trust_proxy_headers_by_default(monkeypatch):
+def test_mcp_does_not_trust_proxy_headers_by_default(migrated, monkeypatch):
     """MCP по сети не разбирает X-Forwarded-For, пока прокси не назван явно.
 
     uvicorn по умолчанию переписывает адрес клиента из этого заголовка, если
@@ -319,7 +319,7 @@ def test_mcp_does_not_trust_proxy_headers_by_default(monkeypatch):
     assert captured["forwarded_allow_ips"] is None
 
 
-def test_mcp_trusts_named_proxies(monkeypatch):
+def test_mcp_trusts_named_proxies(migrated, monkeypatch):
     """С явно названным прокси заголовок снова разбирается - иначе за nginx
     в журнал ключа попадал бы адрес самого прокси, одинаковый для всех."""
     captured = {}

@@ -98,6 +98,20 @@ async def test_unmigrated_database_raises_named_error(database_file):
     assert "spool migrate" in str(exc.value)
 
 
+async def test_partially_migrated_database_raises_named_error(partially_migrated):
+    """Недокаченная база - тот же отказ, что и совсем пустая.
+
+    Раньше проверка смотрела на одну таблицу messages, и такая база коллектор
+    не останавливала: он поднимался и падал позже, на первом апдейте, который
+    дотягивался до таблицы из непринятой миграции.
+    """
+    with pytest.raises(collector.SchemaNotMigratedError) as exc:
+        await collector.run_source(FakeSource("bot", updates(1)))
+
+    assert "004_admin.sql" in str(exc.value)
+    assert "spool migrate" in str(exc.value)
+
+
 async def test_unmigrated_database_does_not_trigger_restart_loop(database_file):
     """Перезапуск миграции не накатит, поэтому цикл должен оборваться сразу.
 
