@@ -20,3 +20,6 @@ data/
 .DS_Store
 .pytest_cache/
 .ruff_cache/
+
+# Рабочие копии субагентов: временные клоны репозитория, в историю им нельзя.
+.claude/worktrees/

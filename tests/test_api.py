@@ -394,3 +394,21 @@ def test_non_ascii_token_is_refused_not_crashed(client):
     response = client.get("/chats", headers={"X-Spool-Token": "café-wrong".encode("latin-1")})
 
     assert response.status_code == 401
+
+
+async def test_non_ascii_secret_in_settings_does_not_break_authorization(monkeypatch):
+    """Не-ASCII в самом SPOOL_API_TOKEN не роняет проверку.
+
+    Этот сценарий страшнее заголовка: там падал один запрос постороннего, а
+    здесь - каждая проверка, включая проверку верного токена, то есть сервис
+    переставал пускать кого бы то ни было. Проверяем сам token_is_valid, а не
+    эндпоинт: до эндпоинта такой токен не доедет - HTTP-заголовки не переносят
+    кириллицу, и это отдельная проблема настройки (см. задачу про проверку
+    токена на старте), но падать сравнение не имеет права.
+    """
+    from spool.auth import token_is_valid
+
+    monkeypatch.setattr(settings, "api_token", "секрет-9f2c")
+
+    assert await token_is_valid("секрет-9f2c") is True
+    assert await token_is_valid("другой") is False
