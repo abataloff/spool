@@ -10,49 +10,14 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from spool import __version__, repository
+from spool.admin.routes import SECURITY_HEADERS
+from spool.admin.routes import router as admin_router
 from spool.auth import check_network_exposure, token_is_valid
 from spool.config import settings
 from spool.db import connect
+from spool.media.serve import MediaUnavailableError, resolve_media_file
 
 logger = logging.getLogger(__name__)
-
-# Типы, которые разрешено повторить в Content-Type как есть. Принцип белого
-# списка, а не чёрного: mime_type записи пришёл вместе с файлом от постороннего
-# человека, проверить его нечем, а перечислить все опасные типы невозможно -
-# поэтому знакомые пассивные форматы (картинка, звук, видео, pdf, простой
-# текст) отдаём под своим типом, а всё незнакомое - потоком байт.
-# Сюда сознательно не входят text/html и image/svg+xml: браузер исполняет их
-# скрипты в origin API. SVG выглядит обычной картинкой, но это XML со
-# скриптами внутри, и его любят использовать ровно для такой подмены - не
-# добавляйте его к остальным image/*.
-SAFE_MEDIA_TYPES = frozenset(
-    {
-        "image/jpeg",
-        "image/png",
-        "image/gif",
-        "image/webp",
-        "video/mp4",
-        "video/webm",
-        "video/quicktime",
-        "audio/mpeg",
-        "audio/mp4",
-        "audio/ogg",
-        "audio/wav",
-        "application/pdf",
-        "text/plain",
-    }
-)
-
-
-def safe_media_type(mime_type: str | None) -> str:
-    """Сводит mime_type записи к безопасному значению для Content-Type.
-
-    Параметры (`; charset=...`) и регистр отбрасываем до сравнения: без этого
-    `TEXT/HTML` или `text/html; charset=utf-8` прошли бы мимо белого списка.
-    """
-    mime = (mime_type or "").split(";")[0].strip().lower()
-    return mime if mime in SAFE_MEDIA_TYPES else "application/octet-stream"
-
 
 async def require_token(x_spool_token: str | None = Header(default=None)) -> None:
     # Сама проверка живёт в spool.auth: то же правило применяет MCP по сети,
@@ -82,6 +47,25 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="spool", version=__version__, lifespan=lifespan)
+
+# Веб-панель живёт в том же приложении: база одна, отдельный процесс ничего не
+# дал бы. Роутер подключается всегда, но без SPOOL_ADMIN_PASSWORD панель
+# выключена: форма входа отвечает 503, а уже выданные сессии перестают
+# действовать - см. spool/admin/routes.py.
+app.include_router(admin_router)
+
+
+@app.middleware("http")
+async def admin_security_headers(request, call_next):
+    """Защитные заголовки на ответы панели.
+
+    Только на /admin: программному API они не нужны, а панель открывают в
+    браузере, где cookie сессии лежит рядом с чужим текстом и чужими файлами.
+    """
+    response = await call_next(request)
+    if request.url.path.startswith("/admin"):
+        response.headers.update(SECURITY_HEADERS)
+    return response
 
 # Токен требуют все эндпоинты, кроме /health: он нужен healthcheck'ам и
 # мониторингу, которых неудобно учить секретам. Поэтому зависимость висит не на
@@ -167,66 +151,6 @@ async def send(request: SendRequest) -> dict:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@protected.get("/media/{media_id}")
-async def media(media_id: int) -> FileResponse:
-    """Отдаёт скачанный файл вложения по id записи media_files.
-
-    id и статус приходят в сообщениях (`media_status`, `media_local_path`);
-    файл отдаётся только у записей со статусом done.
-    """
-    async with connect() as conn:
-        cursor = await conn.execute(
-            "SELECT status, local_path, mime_type FROM media_files WHERE id = ?",
-            (media_id,),
-        )
-        row = await cursor.fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail=f"Нет записи медиа с id {media_id}")
-    status, local_path, mime_type = row["status"], row["local_path"], row["mime_type"]
-    if status != "done" or not local_path:
-        # 409, а не 404: запись существует, но её состояние не позволяет отдать
-        # файл. 404 заставил бы клиента думать, что id неверный, хотя pending
-        # или failed - временные состояния, а skipped - осознанное решение.
-        raise HTTPException(
-            status_code=409,
-            detail=f"Файл не скачан: статус записи {media_id} - {status!r}, "
-            "отдать можно только done",
-        )
-    # Путь в БД относительный; склеиваем с каталогом медиа и проверяем уже
-    # разрешённый результат, а не строку: даже если в БД когда-нибудь попадёт
-    # `../../etc/passwd` или симлинк наружу, эндпоинт не должен превращаться в
-    # произвольное чтение файлов машины.
-    media_root = settings.media_root
-    file_path = (media_root / local_path).resolve()
-    if not file_path.is_relative_to(media_root):
-        logger.error(
-            "Путь записи media_files id=%s выходит за каталог медиа: %r", media_id, local_path
-        )
-        raise HTTPException(
-            status_code=404, detail=f"Файл записи {media_id} недоступен: некорректный путь"
-        )
-    if not file_path.is_file():
-        # Запись есть, а файла нет - удалили руками или каталог не тот. Отдаём
-        # внятную ошибку вместо трейсбека от FileResponse.
-        raise HTTPException(
-            status_code=404,
-            detail=f"Файл записи {media_id} отсутствует на диске "
-            "(скачан, но удалён или каталог медиа не тот)",
-        )
-    # attachment на всё: архив отдаёт файлы для сохранения, а не для просмотра
-    # в браузере, и на открытой странице чужое вложение уже ничего не значит.
-    # Имя файла не подставляем сознательно: настоящего имени в media_files нет
-    # (в БД лежит только служебное <file_unique_id>.<ext>), так что подставить
-    # можно лишь бессмысленную для человека строку - а цена ошибки в её
-    # экранировании (кавычки, перевод строки, не-ASCII с filename*) выше, чем
-    # польза. Появится настоящее имя в записи - можно вернуться к вопросу.
-    return FileResponse(
-        file_path,
-        media_type=safe_media_type(mime_type),
-        headers={"Content-Disposition": "attachment"},
-    )
-
-
 @protected.post("/cursors")
 async def cursors(request: MarkReadRequest) -> dict:
     async with connect() as conn:
@@ -238,6 +162,32 @@ async def cursors(request: MarkReadRequest) -> dict:
         "chat_id": request.chat_id,
         "last_seen_message_id": last_seen,
     }
+
+
+@protected.get("/media/{media_id}")
+async def media(media_id: int) -> FileResponse:
+    """Отдаёт скачанный файл вложения по id записи media_files.
+
+    id и статус приходят в сообщениях (`media_status`, `media_local_path`);
+    файл отдаётся только у записей со статусом done. Проверки пути и типа
+    живут в spool.media.serve - тем же кодом пользуется веб-панель.
+    """
+    try:
+        file_path, media_type = await resolve_media_file(media_id)
+    except MediaUnavailableError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    # attachment на всё: архив отдаёт файлы для сохранения, а не для просмотра
+    # в браузере, и на открытой странице чужое вложение уже ничего не значит.
+    # Имя файла не подставляем сознательно: настоящего имени в media_files нет
+    # (в БД лежит только служебное <file_unique_id>.<ext>), так что подставить
+    # можно лишь бессмысленную для человека строку - а цена ошибки в её
+    # экранировании (кавычки, перевод строки, не-ASCII с filename*) выше, чем
+    # польза. Появится настоящее имя в записи - можно вернуться к вопросу.
+    return FileResponse(
+        file_path,
+        media_type=media_type,
+        headers={"Content-Disposition": "attachment"},
+    )
 
 
 app.include_router(protected)

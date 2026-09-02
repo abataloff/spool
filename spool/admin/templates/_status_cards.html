@@ -1,0 +1,63 @@
+{# Обновляется по таймеру через HTMX, поэтому вынесено отдельным фрагментом. #}
+<div class="cards">
+  <div class="card">
+    <div class="label">Сообщений</div>
+    <div class="value">{{ archive.messages }}</div>
+    <div class="note">в {{ archive.chats }} чатах</div>
+  </div>
+  <div class="card">
+    <div class="label">Исходящие</div>
+    <div class="value">{{ queues.outbox.get('pending', 0) }}</div>
+    <div class="note">
+      {% if queues.outbox.get('failed') %}
+        <span class="pill bad">{{ queues.outbox['failed'] }} не ушли</span>
+      {% else %}ждут отправки{% endif %}
+    </div>
+  </div>
+  <div class="card">
+    <div class="label">Вложения</div>
+    <div class="value">{{ queues.media.get('pending', 0) }}</div>
+    <div class="note">
+      {% if queues.media.get('failed') %}
+        <span class="pill bad">{{ queues.media['failed'] }} не скачались</span>
+      {% else %}{{ (archive.media_bytes / 1048576) | round(1) }} МБ на диске{% endif %}
+    </div>
+  </div>
+  <div class="card">
+    <div class="label">Последнее сообщение</div>
+    <div class="value" style="font-size: 1.05rem;">{{ archive.last_message_at or '-' }}</div>
+    <div class="note">UTC</div>
+  </div>
+</div>
+
+<h2>Источники</h2>
+<div class="table-wrap">
+<table>
+  <tr><th>Бот</th><th>Отметился</th><th>Чатов</th><th>Последнее сообщение</th><th>Состояние</th></tr>
+  {% for account in accounts %}
+  <tr>
+    <td>{{ account.label }}{% if account.username %} <span class="muted">@{{ account.username }}</span>{% endif %}</td>
+    <td>{{ account.last_poll_at or '-' }}</td>
+    <td>{{ account.chats }}</td>
+    <td>{{ account.last_message_at or '-' }}</td>
+    <td>
+      {% if account.last_error %}
+        <span class="pill bad" title="{{ account.last_error }}">остановлен</span>
+      {% elif account.last_poll_at %}
+        <span class="pill ok">работает</span>
+      {% else %}
+        <span class="pill warn">не отмечался</span>
+      {% endif %}
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="5" class="muted">Ни один бот ещё не запускался.</td></tr>
+  {% endfor %}
+</table>
+</div>
+{% if accounts %}
+<p class="muted" style="font-size: 0.85rem;">
+  «Отметился» - время последнего витка опроса Telegram, а не последнего
+  сообщения: в тихом чате апдейтов нет часами, и по ним живость не понять.
+</p>
+{% endif %}

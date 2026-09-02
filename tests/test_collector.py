@@ -7,7 +7,7 @@ import pytest
 from spool import collector, repository
 from spool.db import connect
 from spool.sources.telegram.client import TelegramError
-from tests.conftest import FakeSource, make_message, make_update, scalar
+from tests.conftest import FakeSource, make_message, make_update, scalar, wait_until
 
 
 async def stored_update_ids(conn) -> list[int]:
@@ -154,3 +154,86 @@ async def test_run_all_survives_death_of_one_source(migrated, monkeypatch):
     # что процесс НЕ завершился из-за смерти соседа.
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(collector.run_all(), timeout=0.5)
+
+
+# --- Отметка живости для панели ---------------------------------------------
+
+
+class SilentSource(FakeSource):
+    """Тихий чат: poll висит без апдейтов, как настоящий long polling."""
+
+    async def poll(self, cursor_state):
+        self.polled_from.append(dict(cursor_state))
+        await asyncio.Event().wait()
+        # Недостижимо, но без yield в теле функция не станет async-генератором.
+        yield make_update(0)
+
+
+async def test_run_source_marks_liveness(conn):
+    """После прогона у аккаунта заполнен last_poll_at - панели есть что показать."""
+    await collector.run_source(FakeSource("bot", updates(1)))
+
+    assert await scalar(conn, "SELECT last_poll_at FROM accounts") is not None
+
+
+async def test_heartbeat_beats_while_poll_is_silent(conn, monkeypatch):
+    """Биение идёт независимо от апдейтов - иначе тихий чат неотличим от сбоя.
+
+    Стартовую отметку делает сам run_source, поэтому стираем её руками и ждём
+    следующую: она может прийти только из фоновой задачи.
+    """
+    monkeypatch.setattr(collector, "HEARTBEAT_INTERVAL", 0.01)
+    task = asyncio.create_task(collector.run_source(SilentSource("bot")))
+
+    async def marked() -> bool:
+        return await scalar(conn, "SELECT last_poll_at FROM accounts") is not None
+
+    assert await wait_until(marked), "не появилась стартовая отметка"
+    await conn.execute("UPDATE accounts SET last_poll_at = NULL, last_error = 'старый сбой'")
+    assert await wait_until(marked), "фоновое биение не отметило живость"
+    # Биение пишет error=None, поэтому заодно проверяем требование про
+    # обнуление last_error на успешном витке.
+    assert await scalar(conn, "SELECT last_error FROM accounts") is None
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_401_reason_recorded_in_last_error(conn):
+    """Остановленный навсегда источник должен объяснить панели, почему."""
+    source = FakeSource("bot", updates(1), poll_error=TelegramError(401, "Unauthorized"),
+                        poll_error_after=0)
+
+    await asyncio.wait_for(collector.run_source_forever(source), timeout=1.0)
+
+    assert "Unauthorized" in await scalar(conn, "SELECT last_error FROM accounts")
+
+
+async def test_transient_error_recorded_before_restart(conn):
+    """Причина падения видна в панели, пока источник ждёт перезапуска."""
+    source = FakeSource("bot", updates(1), poll_error=RuntimeError("сеть отвалилась"),
+                        poll_error_after=0)
+    task = asyncio.create_task(collector.run_source_forever(source))
+
+    async def has_error() -> bool:
+        error = await scalar(conn, "SELECT last_error FROM accounts")
+        return error is not None
+
+    # Ловим запись во время паузы RECONNECT_DELAY перед перезапуском.
+    assert await wait_until(has_error), "причина сбоя не записана в last_error"
+    assert "сеть отвалилась" in await scalar(conn, "SELECT last_error FROM accounts")
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_successful_run_clears_last_error(conn):
+    """Восстановившийся источник не должен вечно значиться «остановленным»."""
+    account = await repository.upsert_account(conn, "telegram_bot", "bot")
+    await repository.mark_account_polled(conn, account["id"], error="Telegram API 401")
+
+    await collector.run_source(FakeSource("bot", updates(1)))
+
+    assert await scalar(conn, "SELECT last_error FROM accounts") is None
