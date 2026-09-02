@@ -137,11 +137,35 @@ def api() -> None:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
 
+    # По умолчанию uvicorn идёт с proxy_headers=True и forwarded_allow_ips=
+    # 127.0.0.1, то есть переписывает scope["client"] из X-Forwarded-For, если
+    # соединение пришло с loopback. Ровно так стоит `spool api` за nginx на той
+    # же машине - и тогда любой клиент подделкой заголовка выбирает себе адрес,
+    # по которому считается пауза после неверных паролей: она обходится одной
+    # строкой (см. spool/admin/throttle.py). Молча полагаться на то, что чужой
+    # nginx перезапишет заголовок, нельзя - минимальный proxy_pass его не
+    # трогает, и поломка не видна снаружи. Поэтому по умолчанию заголовок не
+    # разбирается вовсе, а доверие включается явно, списком адресов прокси.
+    trusted = settings.trusted_proxy_addresses
+    if trusted:
+        # Через typer, а не через logging: логирование в этой команде
+        # настраивает сам uvicorn, и до его старта наша запись никуда бы не
+        # поехала. А знать об этом режиме надо до первого запроса.
+        typer.echo(
+            "X-Forwarded-For принимается от: "
+            + ", ".join(trusted)
+            + ". Прокси обязан перезаписывать этот заголовок "
+            "(proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for), "
+            "иначе адрес клиента подделывается одной строкой.",
+            err=True,
+        )
     uvicorn.run(
         "spool.api.app:app",
         host=settings.api_host,
         port=settings.api_port,
         log_level=settings.log_level.lower(),
+        proxy_headers=bool(trusted),
+        forwarded_allow_ips=trusted or None,
     )
 
 

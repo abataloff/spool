@@ -181,7 +181,10 @@ async def login(request: Request, password: str = Form("")) -> Response:
         return templates.TemplateResponse(
             request, "disabled.html", {"version": __version__}, status_code=503
         )
-    client = request.client.host if request.client else "?"
+    # Через client_key, а не сырым request.client.host: при доверенном прокси
+    # там оказывается то, что стояло в X-Forwarded-For, и ключом словаря (и
+    # строкой в логе) стала бы присланная строка любой длины и любого вида.
+    client = throttle.client_key(request.client.host if request.client else None)
     if wait := throttle.retry_after(client):
         # Пароль во время паузы не проверяется вовсе - в том числе верный.
         # Иначе пауза не стоила бы перебору ничего: он продолжал бы слать
@@ -217,7 +220,9 @@ async def login(request: Request, password: str = Form("")) -> Response:
     throttle.record_success(client)
     token, _ = await admin_session.create_session(
         request.headers.get("user-agent"),
-        request.client.host if request.client else None,
+        # Тот же разобранный адрес, что и у паузы: в строке сессии в базе не
+        # место присланному тексту произвольной длины.
+        None if client == throttle.UNKNOWN_CLIENT else client,
     )
     response = RedirectResponse("/admin/", status_code=303)
     response.set_cookie(
