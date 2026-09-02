@@ -222,6 +222,19 @@ async def test_integration_keys_scope_check_rejects_unknown_scope(migrated):
             )
 
 
+@pytest.mark.parametrize("name", ["", "   "])
+async def test_integration_key_name_must_not_be_empty(migrated, name):
+    """Схема страхует от записи мимо repository: имя - единственный способ
+    понять, чей это ключ, а писателем скоро станет и панель (#29)."""
+    async with connect() as conn:
+        with pytest.raises(aiosqlite.IntegrityError):
+            await conn.execute(
+                "INSERT INTO integration_keys (name, key_hash, prefix)"
+                " VALUES (?, 'hash-1', 'hash-1')",
+                (name,),
+            )
+
+
 async def test_integration_key_hash_is_unique(migrated):
     """Один хеш - один ключ: иначе отзыв одной строки оставлял бы вторую живой."""
     async with connect() as conn:
