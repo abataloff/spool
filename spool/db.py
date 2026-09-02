@@ -20,11 +20,17 @@ from spool.config import settings
 #: Формат хранения времени: UTC, без смещения, лексикографически сортируемый.
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
+#: Сколько ждать освобождения блокировки записи, прежде чем падать
+#: `database is locked`. Вынесено из PRAGMAS отдельным именем, потому что одно
+#: место его временно снимает: отметка использования ключа интеграции ждать не
+#: имеет права - см. spool/auth.py.
+BUSY_TIMEOUT_MS = 10000
+
 PRAGMAS = (
     "PRAGMA journal_mode = WAL",         # читатели не блокируют писателя
     "PRAGMA synchronous = NORMAL",       # с WAL безопасно и заметно быстрее FULL
     "PRAGMA foreign_keys = ON",
-    "PRAGMA busy_timeout = 10000",       # ждать освобождения блокировки, а не падать
+    f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}",  # ждать блокировку, а не падать
 )
 
 

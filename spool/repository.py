@@ -1063,6 +1063,21 @@ async def list_integration_keys(conn: aiosqlite.Connection) -> list[dict[str, An
     return [row_to_dict(row) for row in rows]
 
 
+async def count_live_integration_keys(conn: aiosqlite.Connection) -> int:
+    """Сколько ключей действует сейчас: не отозваны и не истекли.
+
+    Условие то же, что у get_live_integration_key, - иначе счётчик отвечал бы
+    не про те ключи, которые пускают в сервис.
+    """
+    async with conn.execute(
+        "SELECT COUNT(*) FROM integration_keys"
+        " WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        (now_db_time(),),
+    ) as cursor:
+        row = await cursor.fetchone()
+    return row[0]
+
+
 async def revoke_integration_key(conn: aiosqlite.Connection, key_id: int) -> bool:
     """Отзывает ключ. False - такого ключа нет или он уже отозван.
 

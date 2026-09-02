@@ -12,7 +12,12 @@ from pydantic import BaseModel
 from spool import __version__, repository
 from spool.admin.routes import SECURITY_HEADERS
 from spool.admin.routes import router as admin_router
-from spool.auth import check_network_exposure, check_token_is_transferable, token_is_valid
+from spool.auth import (
+    check_network_exposure,
+    check_token_is_transferable,
+    token_is_valid,
+    warn_if_keys_are_ignored,
+)
 from spool.config import settings
 from spool.db import connect
 from spool.media.serve import MediaUnavailableError, resolve_media_file
@@ -52,6 +57,9 @@ async def lifespan(app: FastAPI):
             raise RuntimeError(
                 "В базе нет таблицы messages: выполните `spool migrate` перед запуском API"
             )
+    # Отдельно от check_network_exposure, потому что ответ лежит в базе:
+    # пустой токен при выпущенных ключах - это «ключи не ограничивают ничего».
+    await warn_if_keys_are_ignored()
     yield
 
 
