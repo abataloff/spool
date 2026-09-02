@@ -810,17 +810,33 @@ async def purge_expired_admin_sessions(conn: aiosqlite.Connection) -> int:
     return cursor.rowcount
 
 
-async def mark_account_polled(
-    conn: aiosqlite.Connection, account_id: int, error: str | None = None
-) -> None:
+async def mark_account_polled(conn: aiosqlite.Connection, account_id: int) -> None:
     """Отметка живости источника на витке поллинга.
 
     Судить о живости по последнему сообщению нельзя: в тихом чате апдейтов нет
     часами, и остановившийся коллектор выглядел бы так же, как работающий.
+
+    Успешный виток заодно снимает прежнюю ошибку: иначе однажды упавший и
+    восстановившийся источник навсегда значился бы в панели остановленным.
     """
     await conn.execute(
-        "UPDATE accounts SET last_poll_at = ?, last_error = ? WHERE id = ?",
-        (now_db_time(), error, account_id),
+        "UPDATE accounts SET last_poll_at = ?, last_error = NULL WHERE id = ?",
+        (now_db_time(), account_id),
+    )
+
+
+async def record_account_error(
+    conn: aiosqlite.Connection, account_id: int, error: str
+) -> None:
+    """Причина остановки источника - без обновления отметки живости.
+
+    Отдельный запрос, а не аргумент к mark_account_polled: источник в этот
+    момент как раз не работает, и обновлять last_poll_at значило бы показывать
+    крашлупящегося бота свежим - «отметился секунду назад, но с ошибкой»
+    выглядит как рабочий с помехой, а не как остановленный.
+    """
+    await conn.execute(
+        "UPDATE accounts SET last_error = ? WHERE id = ?", (error, account_id)
     )
 
 

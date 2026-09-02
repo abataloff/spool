@@ -43,10 +43,12 @@
     <td>
       {% if account.last_error %}
         <span class="pill bad" title="{{ account.last_error }}">остановлен</span>
-      {% elif account.last_poll_at %}
-        <span class="pill ok">работает</span>
-      {% else %}
+      {% elif account.stale and account.last_poll_at %}
+        <span class="pill bad">молчит</span>
+      {% elif account.stale %}
         <span class="pill warn">не отмечался</span>
+      {% else %}
+        <span class="pill ok">работает</span>
       {% endif %}
     </td>
   </tr>
@@ -59,5 +61,8 @@
 <p class="muted" style="font-size: 0.85rem;">
   «Отметился» - время последнего витка опроса Telegram, а не последнего
   сообщения: в тихом чате апдейтов нет часами, и по ним живость не понять.
+  «Молчит» - отметки нет дольше полутора минут: процесс остановлен или завис.
+  Остановку в контейнере коллектор записать не успевает (SIGTERM убивает его
+  мгновенно), поэтому панель судит по свежести отметки, а не по прощанию.
 </p>
 {% endif %}

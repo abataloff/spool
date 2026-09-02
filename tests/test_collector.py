@@ -232,8 +232,54 @@ async def test_transient_error_recorded_before_restart(conn):
 async def test_successful_run_clears_last_error(conn):
     """Восстановившийся источник не должен вечно значиться «остановленным»."""
     account = await repository.upsert_account(conn, "telegram_bot", "bot")
-    await repository.mark_account_polled(conn, account["id"], error="Telegram API 401")
+    await repository.record_account_error(conn, account["id"], "Telegram API 401")
 
     await collector.run_source(FakeSource("bot", updates(1)))
 
     assert await scalar(conn, "SELECT last_error FROM accounts") is None
+
+
+async def test_error_does_not_refresh_the_liveness_mark(conn):
+    """Запись причины сбоя не двигает last_poll_at.
+
+    Иначе крашлупящийся источник выглядел бы свежим: «отметился секунду назад,
+    но с ошибкой» читается как рабочий с помехой, а не как остановленный.
+    """
+    account = await repository.upsert_account(conn, "telegram_bot", "bot")
+    await repository.mark_account_polled(conn, account["id"])
+    before = await scalar(conn, "SELECT last_poll_at FROM accounts")
+
+    await repository.record_account_error(conn, account["id"], "Telegram API 401")
+
+    assert await scalar(conn, "SELECT last_poll_at FROM accounts") == before
+    assert await scalar(conn, "SELECT last_error FROM accounts") == "Telegram API 401"
+
+
+async def test_failing_heartbeat_does_not_replace_the_real_error(monkeypatch, conn):
+    """Падение задачи-биения не подменяет причину выхода из run_source.
+
+    Биение открывает своё соединение, и оно может не открыться - например,
+    сосед держит базу в EXCLUSIVE. Если бы наружу уходило это исключение,
+    401 превращался бы в «database is locked»: источник вместо штатной
+    остановки уходил бы в вечный перезапуск, а панель показывала бы ложный
+    диагноз - ровно то, против чего отметка живости и делалась.
+    """
+    started = asyncio.Event()
+
+    async def broken_heartbeat(label: str, account_id: int) -> None:
+        started.set()
+        raise RuntimeError("биение сломалось")
+
+    monkeypatch.setattr(collector, "_heartbeat", broken_heartbeat)
+
+    # poll_error_after=1, а не сразу: падение на первом же витке случается
+    # раньше первого await, задача-биение не успевает даже начаться, и тест
+    # проходил бы при любой обработке - проверено, на изломе он был зелёным.
+    source = FakeSource(
+        "bot", updates(1), poll_error=TelegramError(401, "Unauthorized"), poll_error_after=1
+    )
+    with pytest.raises(TelegramError) as excinfo:
+        await collector.run_source(source)
+
+    assert started.is_set(), "биение не успело упасть - тест ничего не проверил"
+    assert excinfo.value.code == 401, "наружу ушла ошибка биения вместо настоящей"
