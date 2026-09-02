@@ -7,6 +7,7 @@ cookie-сессии, остальное остаётся программным 
 
 import logging
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,13 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin", include_in_schema=False)
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+
+#: Через сколько секунд без отметки источник считается замолчавшим. Три
+#: периода биения: один пропуск бывает от паузы на записи, три подряд означают,
+#: что процесс не работает. Полагаться на запись при остановке нельзя - процесс
+#: в контейнере умирает по SIGTERM мгновенно и попрощаться не успевает.
+STALE_AFTER_SECONDS = 3 * 30
+
 
 #: Потребитель, под именем которого панель ведёт своё непрочитанное. Отдельный
 #: от `claude`: прочитанное человеком в браузере не должно скрывать сообщения
@@ -143,18 +151,38 @@ async def logout(request: Request, csrf_token: str = Form("")) -> Response:
     return response
 
 
+async def _status_context() -> dict[str, Any]:
+    """Данные страницы статуса. Общие у полной страницы и у обновляемого блока."""
+    async with connect() as conn:
+        accounts = await repository.account_states(conn)
+        for account in accounts:
+            account["stale"] = _is_stale(account["last_poll_at"])
+        return {
+            "accounts": accounts,
+            "queues": await repository.queue_summary(conn),
+            "archive": await repository.archive_summary(conn),
+        }
+
+
+def _is_stale(last_poll_at: str | None) -> bool:
+    """Замолчал ли источник: отметки нет или она слишком старая.
+
+    Судим по свежести отметки, а не по факту записи об остановке: контейнер
+    получает SIGTERM и умирает мгновенно, попрощаться процесс не успевает, и
+    остановленный коллектор иначе значился бы работающим вечно.
+    """
+    if not last_poll_at:
+        return True
+    seen = datetime.strptime(last_poll_at, "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+    return (datetime.now(UTC) - seen).total_seconds() > STALE_AFTER_SECONDS
+
+
 @router.get("/")
 async def status_page(request: Request) -> Response:
     session = await _current_session(request)
     if not session:
         return _login_redirect()
-    async with connect() as conn:
-        context = {
-            "accounts": await repository.account_states(conn),
-            "queues": await repository.queue_summary(conn),
-            "archive": await repository.archive_summary(conn),
-        }
-    return _page(request, "status.html", session, **context)
+    return _page(request, "status.html", session, **await _status_context())
 
 
 @router.get("/status-cards")
@@ -163,13 +191,7 @@ async def status_cards(request: Request) -> Response:
     session = await _current_session(request)
     if not session:
         return HTMLResponse("", status_code=401)
-    async with connect() as conn:
-        context = {
-            "accounts": await repository.account_states(conn),
-            "queues": await repository.queue_summary(conn),
-            "archive": await repository.archive_summary(conn),
-        }
-    return _page(request, "_status_cards.html", session, **context)
+    return _page(request, "_status_cards.html", session, **await _status_context())
 
 
 @router.get("/chats")

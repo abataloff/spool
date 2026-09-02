@@ -69,7 +69,7 @@ async def _record_source_error(source: Source, error: str) -> None:
     try:
         async with connect() as conn:
             account = await repository.upsert_account(conn, source.name, source.label)
-            await repository.mark_account_polled(conn, account["id"], error=error)
+            await repository.record_account_error(conn, account["id"], error)
     except Exception:
         log.warning(
             "[%s] Не удалось записать причину сбоя в базу", source.label, exc_info=True
@@ -141,7 +141,21 @@ async def run_source(source: Source) -> None:
             try:
                 await heartbeat
             except asyncio.CancelledError:
-                pass
+                # Отмену глотаем только свою. Если отменяли нас самих (cancel
+                # пришёл снаружи, пока мы ждали биение), проглоченная отмена
+                # означала бы, что процесс не может остановиться.
+                if asyncio.current_task().cancelling():
+                    raise
+            except Exception:
+                # Биение упало само (например, connect не смог открыть базу).
+                # Молчать нельзя, но и подменять причину выхода из run_source
+                # тоже: наружу должно уйти исходное исключение - иначе 401
+                # превратился бы в «database is locked», источник ушёл бы в
+                # вечный перезапуск, а панель показала бы ложный диагноз.
+                log.warning(
+                    "[%s] Задача отметки живости завершилась с ошибкой",
+                    source.label, exc_info=True,
+                )
 
 
 async def run_source_forever(source: Source) -> None:

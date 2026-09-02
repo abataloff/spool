@@ -916,3 +916,28 @@ def test_search_finds_a_message_and_survives_fts_syntax(logged_in, chat_id):
 
     dangerous = client.get("/admin/search", params={"q": 'OR "( AND'})
     assert dangerous.status_code == 200, "операторы FTS5 во вводе уронили страницу"
+
+
+def test_status_marks_a_silent_source_as_stale(logged_in):
+    """Источник без свежей отметки показывается замолчавшим, а не работающим.
+
+    Остановку в контейнере коллектор записать не успевает: SIGTERM убивает
+    процесс мгновенно. Поэтому панель судит по свежести отметки - иначе
+    остановленный `docker compose stop` бот вечно значился бы работающим.
+    """
+    client, _ = logged_in
+    with sqlite3.connect(settings.database_path) as conn:
+        conn.execute("UPDATE accounts SET last_poll_at = '2020-01-01 00:00:00'")
+
+    body = client.get("/admin/").text
+    assert "молчит" in body
+    assert "работает" not in body
+
+    with sqlite3.connect(settings.database_path) as conn:
+        conn.execute(
+            "UPDATE accounts SET last_poll_at = strftime('%Y-%m-%d %H:%M:%S', 'now')"
+        )
+
+    body = client.get("/admin/").text
+    assert "работает" in body
+    assert "молчит" not in body
