@@ -381,3 +381,16 @@ async def test_get_media_path_rejects_paths_outside_the_media_directory(
     """Тот же запрет, что и у /media: инструмент не читалка произвольных файлов."""
     with pytest.raises(ValueError):
         await get_media_path(traversal_paths(secret_file)[kind])
+
+
+def test_non_ascii_token_is_refused_not_crashed(client):
+    """Заголовок с не-ASCII символом - 401, а не 500.
+
+    Правило доступа общее у REST и MCP (spool/auth.py), и сравнение секретов
+    в нём не имеет права падать: compare_digest для строк требует ASCII, а
+    заголовок присылает кто угодно. Пятисотка вместо отказа - и сбой наружу,
+    и подсказка постороннему, что проверка сломана.
+    """
+    response = client.get("/chats", headers={"X-Spool-Token": "café-wrong".encode("latin-1")})
+
+    assert response.status_code == 401
