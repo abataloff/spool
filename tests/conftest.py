@@ -60,6 +60,22 @@ def media_directory(tmp_path, monkeypatch) -> Iterator[Path]:
     yield path
 
 
+@pytest.fixture(autouse=True)
+def integration_key_use_throttle() -> Iterator[None]:
+    """Обнуляет счётчик отметок использования ключей между тестами.
+
+    Счётчик живёт в памяти процесса и ключуется id ключа, а база у каждого
+    теста своя - и в ней снова ключ #1. Без сброса следующий тест видел бы
+    «этот ключ уже отмечали минуту назад» и не дождался бы записи, которую
+    проверяет; порядок тестов при этом решал бы исход.
+    """
+    from spool import auth
+
+    auth._use_marked_at.clear()
+    yield
+    auth._use_marked_at.clear()
+
+
 @pytest.fixture
 def migrated(database_file: str) -> str:
     """База с накаченной схемой. Синхронная - нужна и sync-тестам API."""

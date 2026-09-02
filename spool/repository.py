@@ -996,3 +996,97 @@ async def retry_media(conn: aiosqlite.Connection, media_id: int) -> bool:
         (now_db_time(), media_id),
     )
     return cursor.rowcount > 0
+
+
+# --- Ключи интеграций -------------------------------------------------------
+#
+# Запросы к integration_keys. Значение ключа сюда не попадает никогда - только
+# его sha256: всё, что связано с самим секретом (генерация, хеширование,
+# сверка), живёт в spool/auth.py, здесь остаётся один SQL.
+
+
+async def create_integration_key(
+    conn: aiosqlite.Connection,
+    name: str,
+    key_hash: str,
+    prefix: str,
+    scope: str = "write",
+    expires_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Заводит ключ и возвращает заведённую строку.
+
+    Возвращаем строку целиком, а не id: вызывающему (CLI, а дальше панель)
+    нужно показать человеку срок и время выпуска ровно в том виде, в каком их
+    проставила база, - иначе на экране окажется время, посчитанное отдельно от
+    того, что записано.
+    """
+    async with conn.execute(
+        "INSERT INTO integration_keys (name, key_hash, prefix, scope, expires_at)"
+        " VALUES (?, ?, ?, ?, ?)"
+        " RETURNING *",
+        (name, key_hash, prefix, scope, to_db_time(expires_at)),
+    ) as cursor:
+        row = await cursor.fetchone()
+    return row_to_dict(row)
+
+
+async def get_live_integration_key(
+    conn: aiosqlite.Connection, key_hash: str
+) -> dict[str, Any] | None:
+    """Действующий ключ по хешу значения. Отозванный и истёкший - как отсутствующий.
+
+    Отзыв и срок - часть условия, а не проверка после выборки: для вызывающего
+    такого ключа не должно существовать вовсе. Так отзыв действует сразу, без
+    перезапуска сервиса, - в процессе ничего не закешировано.
+    """
+    async with conn.execute(
+        "SELECT * FROM integration_keys"
+        " WHERE key_hash = ? AND revoked_at IS NULL"
+        "   AND (expires_at IS NULL OR expires_at > ?)",
+        (key_hash, now_db_time()),
+    ) as cursor:
+        row = await cursor.fetchone()
+    return row_to_dict(row) if row else None
+
+
+async def list_integration_keys(conn: aiosqlite.Connection) -> list[dict[str, Any]]:
+    """Все ключи, включая отозванные и истёкшие.
+
+    Отозванные не прячем: «ключ такой-то отозван тогда-то» - это ответ на
+    вопрос «почему интеграция перестала ходить», а исчезнувшая из списка
+    строка такого ответа не даёт.
+    """
+    async with conn.execute(
+        "SELECT * FROM integration_keys ORDER BY id"
+    ) as cursor:
+        rows = await cursor.fetchall()
+    return [row_to_dict(row) for row in rows]
+
+
+async def revoke_integration_key(conn: aiosqlite.Connection, key_id: int) -> bool:
+    """Отзывает ключ. False - такого ключа нет или он уже отозван.
+
+    Условие на revoked_at в WHERE, а не проверка до обновления: повторный отзыв
+    не должен переписывать время первого - по нему потом и разбираются, когда
+    интеграция замолчала.
+    """
+    cursor = await conn.execute(
+        "UPDATE integration_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+        (now_db_time(), key_id),
+    )
+    return cursor.rowcount > 0
+
+
+async def mark_integration_key_used(
+    conn: aiosqlite.Connection, key_id: int, remote_addr: str | None = None
+) -> None:
+    """Отмечает использование ключа.
+
+    Звать на каждый запрос нельзя: это запись, а запись в SQLite берёт
+    глобальную блокировку, которой ждут коллектор и воркеры. Частоту ограничивает
+    вызывающий - см. spool.auth.token_is_valid.
+    """
+    await conn.execute(
+        "UPDATE integration_keys SET last_used_at = ?, last_used_ip = ? WHERE id = ?",
+        (now_db_time(), remote_addr, key_id),
+    )
