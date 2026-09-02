@@ -35,6 +35,17 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def password_fingerprint() -> str:
+    """Отпечаток текущего SPOOL_ADMIN_PASSWORD, которым метятся сессии.
+
+    Хеш, а не сам пароль: в базе секрету не место, а для сверки «тот же пароль
+    или уже другой» достаточно отпечатка.
+    """
+    return hashlib.sha256(
+        settings.admin_password.encode("utf-8", "surrogatepass")
+    ).hexdigest()
+
+
 def password_matches(provided: str) -> bool:
     expected = settings.admin_password
     if not expected:
@@ -50,13 +61,25 @@ async def create_session(user_agent: str | None, remote_addr: str | None) -> tup
     """Заводит сессию и возвращает (значение cookie, csrf-токен)."""
     token = secrets.token_urlsafe(32)
     csrf_token = secrets.token_urlsafe(32)
+    fingerprint = password_fingerprint()
     async with connect() as conn:
         async with transaction(conn):
             # Заодно подчищаем протухшее: отдельного планировщика ради этого
-            # заводить незачем, входов в панель немного.
+            # заводить незачем, входов в панель немного. Сессии от прежнего
+            # пароля тоже убираем - они уже не действуют, и держать их в базе
+            # значит только копить мусор.
             removed = await repository.purge_expired_admin_sessions(conn)
+            removed += await repository.delete_admin_sessions_of_other_passwords(
+                conn, fingerprint
+            )
             await repository.create_admin_session(
-                conn, hash_token(token), csrf_token, session_ttl(), user_agent, remote_addr
+                conn,
+                hash_token(token),
+                csrf_token,
+                fingerprint,
+                session_ttl(),
+                user_agent,
+                remote_addr,
             )
     if removed:
         log.debug("Убрано протухших сессий панели: %s", removed)
@@ -69,11 +92,11 @@ async def load_session(token: str | None) -> dict | None:
         return None
     token_hash = hash_token(token)
     async with connect() as conn:
-        session = await repository.get_admin_session(conn, token_hash)
-        if session is None:
-            return None
-        async with transaction(conn):
-            await repository.touch_admin_session(conn, token_hash)
+        session = await repository.get_admin_session(conn, token_hash, password_fingerprint())
+    # Отметку последнего обращения не пишем: она нигде не читается, а запись
+    # шла бы на каждый запрос страницы - под BEGIN IMMEDIATE, то есть с
+    # глобальной блокировкой записи в SQLite, которую ждут коллектор и воркеры.
+    # Появится экран активных сессий - вернём вместе с ним.
     return session
 
 

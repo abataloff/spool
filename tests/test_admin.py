@@ -11,6 +11,7 @@
 """
 
 import asyncio
+import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import count
@@ -743,3 +744,175 @@ def test_session_stops_working_when_the_panel_is_switched_off(logged_in, monkeyp
     response = client.get("/admin/", follow_redirects=False)
     assert response.status_code == 303
     assert response.headers["location"] == "/admin/login"
+
+
+# --- Найденное ревью PR: отзыв сессий, несуществующий чат, отдача файла ---
+
+
+def test_changing_the_password_revokes_existing_sessions(logged_in, monkeypatch):
+    """Смена SPOOL_ADMIN_PASSWORD гасит все выданные сессии.
+
+    Это штатная реакция на утечку cookie: «сменил пароль» обязано выгонять
+    чужую вкладку. Пока сессия помечена отпечатком прежнего пароля, она
+    открывала бы панель до конца своего срока - сутки по умолчанию.
+    """
+    client, csrf = logged_in
+    assert client.get("/admin/", follow_redirects=False).status_code == 200
+
+    monkeypatch.setattr(settings, "admin_password", "другой-пароль")
+
+    assert client.get("/admin/", follow_redirects=False).status_code == 303
+    # И действие по той же cookie тоже не проходит - не только просмотр.
+    response = client.post(
+        "/admin/logout", data={"csrf_token": csrf}, follow_redirects=False
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "/admin/login"
+
+
+def test_new_session_after_password_change_cleans_the_old_rows(client, monkeypatch):
+    """Вход при новом пароле убирает строки сессий от прежнего.
+
+    Они уже недействительны, и держать их в базе значит копить мусор, который
+    никто никогда не подчистит: сроком они живут сутки.
+    """
+    login(client)
+    assert db_scalar("SELECT COUNT(*) FROM admin_sessions") == 1
+
+    monkeypatch.setattr(settings, "admin_password", "новый-пароль")
+    client.post("/admin/login", data={"password": "новый-пароль"}, follow_redirects=False)
+
+    assert db_scalar("SELECT COUNT(*) FROM admin_sessions") == 1, "старая сессия осталась"
+
+
+def test_chat_page_shows_the_requested_chat(logged_in, chat_id):
+    """Страница чата показывает переписку именно этого чата.
+
+    Тест на содержимое, а не на код ответа: подмена chat_id в запросе к базе
+    осталась бы незамеченной, а это чужая переписка на экране.
+    """
+    client, _ = logged_in
+    with sqlite3.connect(settings.database_path) as conn:
+        conn.execute(
+            "INSERT INTO messages (chat_id, account_id, external_message_id, direction,"
+            " text, sent_at) VALUES (?, 1, 991, 'in', 'сообщение нужного чата',"
+            " '2026-01-01 10:00:00')",
+            (chat_id,),
+        )
+
+    body = client.get(f"/admin/chats/{chat_id}").text
+
+    assert "сообщение нужного чата" in body
+
+
+def test_missing_chat_gives_404_not_a_form_into_nowhere(logged_in):
+    """Несуществующий чат - 404, а не страница с рабочей формой отправки."""
+    client, csrf = logged_in
+
+    assert client.get("/admin/chats/999999", follow_redirects=False).status_code == 404
+
+    response = client.post(
+        "/admin/chats/999999/send",
+        data={"text": "в никуда", "csrf_token": csrf, "confirm": "yes"},
+        follow_redirects=False,
+    )
+    assert response.status_code == 404, "отправка в несуществующий чат не дала 404"
+    assert db_scalar("SELECT COUNT(*) FROM outbox") == 0
+
+
+def test_media_file_is_served_to_a_session_and_denied_without_one(logged_in, tmp_path):
+    """Файл вложения отдаётся по сессии панели и не отдаётся без неё.
+
+    Ссылка на файл ведёт в панель, а не в REST, именно потому, что браузер не
+    пошлёт X-Spool-Token при обычном переходе.
+    """
+    client, _ = logged_in
+    media_root = settings.media_root
+    (media_root / "ab").mkdir(parents=True, exist_ok=True)
+    (media_root / "ab" / "u1.png").write_bytes(b"PNGDATA")
+    with sqlite3.connect(settings.database_path) as conn:
+        conn.execute(
+            "INSERT INTO media_files (id, source, file_unique_id, file_id, type,"
+            " mime_type, file_size, local_path, status) VALUES (77, 'telegram_bot',"
+            " 'u1', 'f1', 'photo', 'image/png', 7, 'ab/u1.png', 'done')"
+        )
+
+    response = client.get("/admin/media/77/file")
+    assert response.status_code == 200
+    assert response.content == b"PNGDATA"
+    assert response.headers["content-disposition"] == "attachment"
+
+    client.cookies.clear()
+    anonymous = client.get("/admin/media/77/file", follow_redirects=False)
+    assert anonymous.status_code == 303, "файл отдан без сессии"
+
+
+def test_retry_refuses_a_message_that_was_actually_delivered(logged_in, chat_id):
+    """Запись в failed с проставленным external_message_id повторять нельзя.
+
+    Такое сочетание не выдумка: зависший воркер отпускает аренду, вторая
+    попытка уходит успешно, а запоздалый ответ первого помечает запись failed.
+    Статус в этот момент врёт, а проставленный external_message_id - нет.
+    Повтор здесь означает второе сообщение живому человеку.
+    """
+    client, csrf = logged_in
+    with sqlite3.connect(settings.database_path) as conn:
+        conn.execute(
+            "INSERT INTO outbox (id, chat_id, text, idempotency_key, status, attempts,"
+            " external_message_id, last_error) VALUES (55, ?, 'ушло, но помечено failed',"
+            " 'k55', 'failed', 1, 888, 'таймаут')",
+            (chat_id,),
+        )
+
+    response = client.post(
+        "/admin/outbox/55/retry", data={"csrf_token": csrf}, follow_redirects=False
+    )
+
+    assert response.status_code == 409
+    assert db_scalar("SELECT status FROM outbox WHERE id = 55") == "failed"
+
+
+def test_cancel_keeps_the_reason_the_message_failed(logged_in, chat_id):
+    """Отмена дописывает пометку, а не затирает прежнюю ошибку.
+
+    Причина неудачи больше нигде не хранится, а панель её показывает: обменять
+    «Telegram ответил 403» на «отменено из панели» значит потерять
+    единственный след того, почему запись не ушла.
+    """
+    client, csrf = logged_in
+    with sqlite3.connect(settings.database_path) as conn:
+        conn.execute(
+            "INSERT INTO outbox (id, chat_id, text, idempotency_key, status, attempts,"
+            " last_error) VALUES (56, ?, 'не ушло', 'k56', 'failed', 5,"
+            " 'Telegram API 403: bot was blocked')",
+            (chat_id,),
+        )
+
+    client.post("/admin/outbox/56/cancel", data={"csrf_token": csrf}, follow_redirects=False)
+
+    last_error = db_scalar("SELECT last_error FROM outbox WHERE id = 56")
+    assert "403" in last_error, "причина неудачи потеряна"
+    assert "отменено" in last_error
+
+
+def test_search_finds_a_message_and_survives_fts_syntax(logged_in, chat_id):
+    """Поиск находит сообщение, а операторы FTS5 во вводе не ломают страницу.
+
+    В синтаксисе FTS5 кавычки, скобки и слово OR - операторы, поэтому сырой
+    пользовательский ввод дал бы синтаксическую ошибку вместо результата.
+    """
+    client, _ = logged_in
+    with sqlite3.connect(settings.database_path) as conn:
+        conn.execute(
+            "INSERT INTO messages (chat_id, account_id, external_message_id, direction,"
+            " text, sent_at) VALUES (?, 1, 771, 'in', 'договорились на среду',"
+            " '2026-01-01 10:00:00')",
+            (chat_id,),
+        )
+
+    found = client.get("/admin/search", params={"q": "договорились"})
+    assert found.status_code == 200
+    assert "договорились на среду" in found.text
+
+    dangerous = client.get("/admin/search", params={"q": 'OR "( AND'})
+    assert dangerous.status_code == 200, "операторы FTS5 во вводе уронили страницу"

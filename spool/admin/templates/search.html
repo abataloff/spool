@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% set page = 'search' %}
+{% block title %}Поиск - spool{% endblock %}
+{% block content %}
+<h1>Поиск по архиву</h1>
+<form method="get" action="/admin/search" style="max-width: 460px;">
+  <input type="text" name="q" value="{{ query }}" autofocus
+         placeholder="Слово или несколько слов">
+  <p><button class="primary" type="submit">Искать</button></p>
+</form>
+
+{% if query %}
+  <p class="muted">{{ results | length }} совпадений{% if results | length == 100 %} (показаны первые 100){% endif %}</p>
+  <div class="table-wrap">
+  <table>
+    <tr><th>Чат</th><th>Когда</th><th>Сообщение</th></tr>
+    {% for row in results %}
+    <tr>
+      <td><a href="/admin/chats/{{ row.chat_id }}">{{ row.chat_title or row.chat_id }}</a></td>
+      <td class="muted">{{ row.sent_at }}</td>
+      <td>{{ (row.text or '')[:160] }}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="3" class="muted">Ничего не нашлось.</td></tr>
+    {% endfor %}
+  </table>
+  </div>
+{% endif %}
+{% endblock %}
