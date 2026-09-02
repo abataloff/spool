@@ -68,6 +68,73 @@ def test_api_starts_without_token_on_loopback(migrated, monkeypatch, host):
         assert test_client.get("/health").status_code == 200
 
 
+def test_api_refuses_to_start_with_non_latin1_token(migrated, monkeypatch):
+    """Гарантия из issue #22: токен с кириллицей не передать в HTTP-заголовке,
+    сервис с ним молча отвечал бы 401 всем - обязан упасть на старте."""
+    monkeypatch.setattr(settings, "api_token", "секрет-9f2c")
+
+    with pytest.raises(RuntimeError, match="SPOOL_API_TOKEN"), TestClient(app):
+        pass
+
+
+async def test_api_accepts_latin1_token(chat_id, monkeypatch):
+    """«é» представим в latin-1 и через заголовок проходит - запрещать его нет
+    причины: сервис обязан и стартовать с таким токеном, и пускать по нему.
+
+    Сервер настоящий, на сокете: TestClient не годится - он перекодирует
+    значения заголовков через utf-8 и ломает latin-1 байты по дороге. Значение
+    шлём байтами latin-1: так кодируют заголовки http.client и requests, а
+    httpx не-ASCII строку отказывается кодировать сам.
+    """
+    import socket
+
+    import httpx
+    import uvicorn
+
+    token = "sécret-9f2c"
+    monkeypatch.setattr(settings, "api_token", token)
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.02)
+    try:
+        async with httpx.AsyncClient() as http_client:
+            response = await http_client.get(
+                f"http://127.0.0.1:{port}/chats",
+                headers={b"X-Spool-Token": token.encode("latin-1")},
+            )
+    finally:
+        server.should_exit = True
+        await task
+
+    assert response.status_code == 200
+
+
+def test_cli_api_refuses_non_latin1_token(monkeypatch):
+    """Отказ доходит до человека внятным текстом с кодом 1, а не трейсбеком
+    uvicorn с кодом 3, - как у команды mcp."""
+    from typer.testing import CliRunner
+
+    from spool import cli as cli_module
+
+    monkeypatch.setattr(settings, "api_token", "секрет-9f2c")
+    # Проверка обязана сработать раньше запуска сервера, но при её пропаже тест
+    # должен упасть, а не повиснуть на вечно слушающем uvicorn - глушим запуск.
+    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: None)
+
+    result = CliRunner().invoke(cli_module.app, ["api"])
+
+    assert result.exit_code == 1
+    assert "SPOOL_API_TOKEN" in result.output
+    assert "Traceback" not in result.output
+
+
 def test_health_needs_no_token(client):
     """Мониторинг не научишь секретам, поэтому /health открыт."""
     response = client.get("/health")

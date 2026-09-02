@@ -122,6 +122,17 @@ def api() -> None:
     """Запустить REST API."""
     import uvicorn
 
+    from spool.auth import check_token_is_transferable
+
+    # Ту же проверку выполнит lifespan, но оттуда RuntimeError доходит до
+    # человека трейсбеком uvicorn с кодом выхода 3. До запуска сервера отказ -
+    # одна строка текста и код 1, как у команды mcp.
+    try:
+        check_token_is_transferable()
+    except RuntimeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
     uvicorn.run(
         "spool.api.app:app",
         host=settings.api_host,
