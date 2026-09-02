@@ -24,7 +24,7 @@ import aiosqlite
 
 from spool import repository
 from spool.config import settings
-from spool.db import connect, transaction
+from spool.db import BUSY_TIMEOUT_MS, connect, transaction
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +68,13 @@ USE_MARK_INTERVAL = 60.0
 #: счётчика городить межпроцессную синхронизацию вокруг отметки времени,
 #: которую читает человек глазами, не стоит.
 _use_marked_at: dict[int, float] = {}
+
+#: Текст ошибки sqlite про отсутствующую таблицу ключей. Сравниваем вместе с
+#: именем таблицы, а не по одной подстроке «no such table»: та матчит любую
+#: отсутствующую таблицу, и поломка чужой части схемы молча разменивалась бы
+#: на понижение доступа с заведомо ложным объяснением в логе. Полноту миграций
+#: правильнее проверять на старте (#32) - тогда этот фолбэк уйдёт целиком.
+MISSING_KEYS_TABLE_ERROR = "no such table: integration_keys"
 
 #: Про отсутствующую таблицу предупреждаем один раз за процесс: проверка идёт
 #: на каждом запросе, и без этого лог утонул бы в повторах.
@@ -170,6 +177,43 @@ def _should_mark_use(key_id: int) -> bool:
     return True
 
 
+async def _mark_use(conn: aiosqlite.Connection, key_id: int, remote_addr: str | None) -> None:
+    """Отмечает использование ключа - best effort, ошибка записи проглатывается.
+
+    Решение о доступе к этому моменту уже принято, а отметка - справочная
+    запись «когда и откуда последний раз ходили». Отменять ею выданный доступ
+    нельзя: запись идёт под BEGIN IMMEDIATE, и если базу в этот момент держит
+    писатель (коллектор, воркер outbox, media-backfill), она ждёт busy_timeout
+    и падает `database is locked`. Раньше это исключение уходило наверх, и
+    запрос с ключом получал 500 там, где запрос с SPOOL_API_TOKEN получал 200:
+    переезд интеграции на ключ делал её менее живучей, причём из-за косметики.
+
+    Повтора не будет ещё минуту: _should_mark_use ставит отметку в памяти до
+    записи, а не после. Для best-effort это и нужно - на занятую базу нельзя
+    набрасываться повторами с каждого запроса, а пропущенная отметка стоит
+    ровно минуты неточности в колонке «последний раз».
+
+    Ждать освобождения базы этой записи тоже не положено, поэтому на время
+    отметки busy_timeout снимается в ноль. Общие 10 секунд здесь означали бы,
+    что при работающем писателе запрос с ключом отвечает через десять секунд
+    вместо мгновения (замерено на живом сервисе: 10.7 с), - и всё это ради
+    строки, которую человек читает глазами раз в месяц. Ноль значит «не вышло
+    сейчас - и не надо».
+    """
+    await conn.execute("PRAGMA busy_timeout = 0")
+    try:
+        async with transaction(conn):
+            await repository.mark_integration_key_used(conn, key_id, remote_addr)
+    except aiosqlite.Error:
+        # Предупреждением, а не debug: молчать про недоступную для записи базу
+        # не стоит, а чаще раза в минуту на ключ эта строка не появится.
+        log.warning("Не удалось отметить использование ключа #%s", key_id, exc_info=True)
+    finally:
+        # Соединение сейчас закроется, но эта функция про его жизненный цикл
+        # ничего не знает: оставлять после себя соединение без таймаута нельзя.
+        await conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+
+
 async def _integration_key_is_valid(provided: str, remote_addr: str | None) -> bool:
     """Ищет действующий ключ в базе и отмечает его использование.
 
@@ -188,10 +232,9 @@ async def _integration_key_is_valid(provided: str, remote_addr: str | None) -> b
             if key is None or not constant_time_equals(key_hash, key["key_hash"]):
                 return False
             if _should_mark_use(key["id"]):
-                async with transaction(conn):
-                    await repository.mark_integration_key_used(conn, key["id"], remote_addr)
+                await _mark_use(conn, key["id"], remote_addr)
     except aiosqlite.OperationalError as exc:
-        if "no such table" not in str(exc):
+        if MISSING_KEYS_TABLE_ERROR not in str(exc):
             raise
         # Новый код на базе без миграции 005. Отказать здесь значило бы
         # отключить работающие интеграции обновлением сервиса - ровно то, чего
@@ -212,25 +255,30 @@ async def _integration_key_is_valid(provided: str, remote_addr: str | None) -> b
 async def token_is_valid(provided: str | None, remote_addr: str | None = None) -> bool:
     """Проверяет секрет из заголовка. При пустом SPOOL_API_TOKEN пускает всех.
 
-    Порядок: сначала ключ интеграции из базы, потом SPOOL_API_TOKEN из конфига.
-    Ключ первым, потому что он и должен вытеснить конфиговый токен; конфиговый
-    остаётся запасным путём на время переезда.
+    Порядок: сначала SPOOL_API_TOKEN из конфига, потом ключ интеграции из базы.
+    Не потому, что конфиговый токен главнее - вытеснить его как раз и должны
+    ключи, - а потому, что его сверка это два хеша в памяти, а проверка ключа
+    идёт в базу: открытие соединения с прагмами стоит около миллисекунды, и
+    платит её каждый запрос, включая запросы тех, кто ключей не выпускал.
+    На исход порядок не влияет ни в одном случае: значение ключа - 64 hex-символа
+    из CSPRNG, совпасть с конфиговым токеном оно может, только если его туда
+    вписали руками, а тогда обе проверки отвечают одинаково - пускать.
 
     remote_addr нужен только для отметки использования: по нему в списке ключей
     видно, откуда ходит интеграция, - без адреса запись «ключ жив» отвечает
     лишь на половину вопроса.
     """
     expected = settings.api_token
+    if provided and expected and constant_time_equals(provided, expected):
+        return True
     # Ключ проверяется даже при пустом SPOOL_API_TOKEN, когда пускают всех:
     # интеграция, пришедшая со своим ключом, должна отметиться в списке
     # использованных, а не раствориться в анонимном потоке.
     if provided and await _integration_key_is_valid(provided, remote_addr):
         return True
-    if not expected:
-        return True
-    if not provided:
-        return False
-    return constant_time_equals(provided, expected)
+    # Пустой SPOOL_API_TOKEN - режим без авторизации, пускаем всех; законен ли
+    # он вообще, решает check_network_exposure на старте.
+    return not expected
 
 
 def check_network_exposure(host: str, service: str, host_env: str) -> None:
@@ -252,6 +300,49 @@ def check_network_exposure(host: str, service: str, host_env: str) -> None:
         "только потому, что он слушает loopback (%s).",
         service, host,
     )
+
+
+async def count_live_keys() -> int:
+    """Сколько ключей сейчас действует. Нет таблицы - значит и ключей нет.
+
+    Нужна не проверке доступа, а честности состояния: см. warn_if_keys_are_ignored.
+    Отсутствие таблицы здесь - не ошибка: ключи живут в ней одной, и пока её нет,
+    их ровно ноль. Про непринятую миграцию говорит проверка доступа, ей и место.
+    """
+    try:
+        async with connect() as conn:
+            return await repository.count_live_integration_keys(conn)
+    except aiosqlite.OperationalError as exc:
+        if MISSING_KEYS_TABLE_ERROR not in str(exc):
+            raise
+        return 0
+
+
+async def warn_if_keys_are_ignored() -> None:
+    """Предупреждает, что при пустом SPOOL_API_TOKEN выпущенные ключи ничего не значат.
+
+    Пустой токен - законный режим без авторизации, и дальше loopback с ним не
+    пускает check_network_exposure. Но с появлением ключей он стал вводить в
+    заблуждение: выпустив ключи, администратор резонно решает, что общий токен
+    больше не нужен, убирает его - и получает сервис, который пускает всех,
+    включая отозванные ключи и запросы вообще без заголовка, а `spool keys list`
+    продолжает показывать ключи действующими. Состояние надо называть вслух.
+
+    Вызывается на старте сетевых входов - там же, где check_network_exposure:
+    предупреждение, которое пишется один раз при запуске, ищут в логе рядом с
+    остальными жалобами на конфигурацию.
+    """
+    if token_required():
+        return
+    live = await count_live_keys()
+    if live > 0:
+        log.warning(
+            "SPOOL_API_TOKEN пуст, а ключей интеграций выпущено: %s. Сейчас они "
+            "не ограничивают ничего - пускают всех, включая отозванные ключи и "
+            "запросы без заголовка. Задайте SPOOL_API_TOKEN, если доступ должен "
+            "проверяться.",
+            live,
+        )
 
 
 def check_token_is_transferable() -> None:

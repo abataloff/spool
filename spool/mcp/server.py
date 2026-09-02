@@ -10,6 +10,7 @@ streamable-http - для подключения по сети; вот он бе�
 дотянулся.
 """
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime
@@ -22,6 +23,7 @@ from spool.auth import (
     check_network_exposure,
     check_token_is_transferable,
     token_is_valid,
+    warn_if_keys_are_ignored,
 )
 from spool.config import settings
 from spool.db import connect
@@ -222,6 +224,9 @@ def run_http(host: str | None = None, port: int | None = None, path: str | None 
     check_network_exposure(host, "MCP", "SPOOL_MCP_HOST")
     # Токен, непредставимый в latin-1, не передать заголовком - см. spool/auth.py.
     check_token_is_transferable()
+    # Ответ лежит в базе, поэтому отдельным вызовом: при пустом SPOOL_API_TOKEN
+    # выпущенные ключи не ограничивают ничего, и сказать об этом надо на старте.
+    asyncio.run(warn_if_keys_are_ignored())
 
     log.info("MCP слушает http://%s:%s%s", host, port, path)
     uvicorn.run(build_http_app(path), host=host, port=port, log_level=settings.log_level.lower())
