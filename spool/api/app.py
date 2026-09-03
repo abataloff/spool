@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from spool import __version__, repository
@@ -148,8 +148,10 @@ class MarkReadRequest(BaseModel):
     up_to_message_id: int | None = None
 
 
-@app.get("/health")
-async def health() -> dict[str, str]:
+# response_model=None: ответ бывает и словарём, и JSONResponse с кодом 503,
+# а по объединению типов FastAPI схему вывести не может.
+@app.get("/health", response_model=None)
+async def health() -> dict[str, str] | JSONResponse:
     """Единственный эндпоинт без токена - статус, версия и состояние схемы;
     ничего чувствительного сюда добавлять нельзя."""
     async with connect() as conn:
@@ -162,14 +164,25 @@ async def health() -> dict[str, str]:
         # мониторинг, который дёргает /health, остаётся зелёным сколь угодно
         # долго при заведомо несогласованной схеме.
         state = await schema_state(conn)
-    # Ответ остаётся 200 и при "ahead": на такой схеме сервис чаще всего
-    # работает, а откат образа - уже аварийная мера, и healthcheck в compose
-    # начал бы перезапускать единственный поднявшийся контейнер. Поэтому
-    # отвечаем «жив», а расхождение отдаём полем - его читают мониторинг и
-    # человек, а не рестарт-политика Docker.
+
+    # Версию отдаём наружу, чтобы по живому сервису было видно, какой образ
+    # крутится. Подробностей о схеме здесь нет намеренно: эндпоинт без токена.
+    body = {"status": "ok", "version": __version__, "schema": state}
+
+    # Ответ остаётся 200 при "ahead": на такой схеме сервис чаще всего работает,
+    # а откат образа - уже аварийная мера; красный healthcheck принялся бы
+    # перезапускать единственный поднявшийся контейнер. Расхождение отдаём
+    # полем - его читают мониторинг и человек, а не рестарт-политика Docker.
     #
-    # Версию отдаём наружу, чтобы по живому сервису было видно, какой образ крутится.
-    return {"status": "ok", "version": __version__, "schema": state}
+    # А вот "behind" - другое дело: код ждёт таблиц, которых в базе нет, и
+    # запросы к ним будут падать. Стартовать на такой базе сервис отказывается,
+    # значит и признавать себя здоровым, доехав до неё на ходу (подменили файл,
+    # восстановили старый бэкап), он не должен. Отвечаем 503: пусть авария
+    # будет видна сразу, а не всплывёт на первом же запросе к новой таблице.
+    if state == "behind":
+        body["status"] = "error"
+        return JSONResponse(body, status_code=503)
+    return body
 
 
 @protected.get("/chats")
