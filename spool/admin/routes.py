@@ -784,6 +784,7 @@ async def issue_integration_key(
     request: Request,
     name: str = Form(""),
     expires_days: str = Form(""),
+    scope: str = Form(auth.DEFAULT_SCOPE),
     csrf_token: str = Form(""),
 ) -> Response:
     """Выпускает ключ и уводит на страницу, где значение показывается один раз."""
@@ -854,8 +855,19 @@ async def issue_integration_key(
             )
         expires_at = datetime.now(UTC) + timedelta(days=days)
 
+    # Значение из формы не доверяем: подобрать список из <select> ничего не
+    # стоит, а неизвестная область уехала бы в базу мимо CHECK - и ключ стал
+    # бы неработоспособным молча.
+    if scope not in auth.SCOPES:
+        return await _integrations_page(
+            request,
+            session,
+            error=f"Неизвестная область действия: допустимы {', '.join(auth.SCOPES)}",
+            status_code=400,
+        )
+
     try:
-        value, row = await auth.issue_key(name, expires_at)
+        value, row = await auth.issue_key(name, expires_at, scope)
     except aiosqlite.OperationalError as exc:
         if not _is_missing_keys_table(exc):
             raise

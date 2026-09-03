@@ -2735,3 +2735,59 @@ def test_the_limits_are_the_ones_the_readme_promises():
         MAX_KEY_NAME_LENGTH,
         MAX_EXPIRES_DAYS,
     ), "границы панели и команды разъехались"
+
+
+def test_panel_issues_a_read_only_key(logged_in):
+    """Ключ, выпущенный в панели с областью read, действительно ограничен.
+
+    До этого форма предлагала только write, а страница честно писала, что
+    разделение не работает. Теперь работает - и панель обязана уметь им
+    пользоваться, иначе выбор из двух зол: врать на странице или выпускать
+    ключи с лишними правами.
+    """
+    client, csrf = logged_in
+
+    response = client.post(
+        "/admin/integrations/issue",
+        data={"name": "только чтение", "scope": "read", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    assert db_scalar("SELECT scope FROM integration_keys WHERE name = 'только чтение'") == "read"
+
+
+def test_panel_defaults_to_full_rights(logged_in):
+    """Без выбора области ключ получает write - как и все выпущенные раньше.
+
+    Иначе обновление сервиса молча отняло бы права у тех, кто просто нажимает
+    «Выпустить», не читая подписей.
+    """
+    client, csrf = logged_in
+
+    client.post(
+        "/admin/integrations/issue",
+        data={"name": "по умолчанию", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+
+    assert db_scalar("SELECT scope FROM integration_keys WHERE name = 'по умолчанию'") == "write"
+
+
+def test_panel_refuses_an_unknown_scope(logged_in):
+    """Подобранная область не доезжает до базы.
+
+    Значение из формы - чужой ввод: список в <select> подделывается за секунду,
+    а неизвестная область упёрлась бы в CHECK схемы уже после того, как человек
+    решил, что ключ выпущен.
+    """
+    client, csrf = logged_in
+
+    response = client.post(
+        "/admin/integrations/issue",
+        data={"name": "подделка", "scope": "root", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 400
+    assert db_scalar("SELECT COUNT(*) FROM integration_keys WHERE name = 'подделка'") == 0
