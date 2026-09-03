@@ -9,6 +9,7 @@
 """
 
 import asyncio
+import logging
 import socket
 
 import httpx
@@ -179,6 +180,232 @@ async def test_tool_added_past_the_table_is_closed_for_a_read_key(
                 await session.initialize()
                 with pytest.raises(MCPError):
                     await session.call_tool(tool_added_past_the_table, {"text": "привет"})
+
+
+# --- Значения перечня, а не только имена ------------------------------------
+#
+# Равенство множеств выше сверяет имена инструментов. Какая область у каждого,
+# оно не проверяет: объявление get_messages, search_messages и get_media_path
+# записью оставляло набор целиком зелёным, при том что read-ключ на этом молча
+# терял историю, поиск и вложения.
+#
+# Параметризацией по самому MCP_SCOPES это не лечится - тест, берущий ожидание
+# из проверяемого перечня, двигает вместе с ним и ожидание. Поэтому ожидание
+# объявлено здесь отдельно, и сверяются два списка.
+
+#: Что каждый инструмент делает на самом деле: читает архив или пишет наружу.
+#: Второй, независимый список - в этом весь смысл; голыми строками, чтобы не
+#: прошла молча и подмена значения самой константы в spool.auth.
+EXPECTED_MCP_SCOPES = {
+    "list_chats": "read",
+    "get_messages": "read",
+    "get_media_path": "read",
+    "search_messages": "read",
+    "mark_read": "read",
+    "send_message": "write",
+}
+
+
+def test_scope_table_says_what_the_tools_actually_do():
+    """Перечень областей MCP совпадает с тем, чего от инструментов ждут.
+
+    Сверяются словари целиком, а не их ключи: имя в перечне ничего не обещает,
+    обещает область.
+    """
+    assert auth.MCP_SCOPES == EXPECTED_MCP_SCOPES, (
+        "перечень областей MCP разошёлся с тем, что инструменты делают - "
+        "поправьте MCP_SCOPES или, если инструмент изменился, оба списка"
+    )
+
+
+def tool_arguments(name: str, chat_id: int) -> dict:
+    """Годные аргументы для вызова инструмента.
+
+    Вызов обязан дойти до проверки области, а не отвалиться раньше на разборе
+    параметров: иначе ошибка инструмента сошла бы за «область пропустила».
+    """
+    return {
+        "list_chats": {"unread_only": False},
+        "get_messages": {"chat_id": chat_id},
+        "get_media_path": {"media_local_path": "нет-такого/файла.jpg"},
+        "search_messages": {"query": "привет"},
+        "mark_read": {"chat_id": chat_id},
+        "send_message": {"chat_id": chat_id, "text": "привет"},
+    }[name]
+
+
+@pytest.mark.parametrize("name", sorted(EXPECTED_MCP_SCOPES))
+async def test_read_key_gets_exactly_what_the_tool_deserves(mcp_url, name):
+    """Каждый инструмент проверен поведением сервера, а не записью в перечне.
+
+    read-ключу читающий инструмент обязан ответить успехом, а пишущий - ошибкой
+    JSON-RPC; write-ключу обязаны отвечать успехом оба. Отказ по области - это
+    именно ошибка протокола (MCPError), а не результат с isError: так его видно
+    отдельно от ошибки внутри самого инструмента, и подменить одно другим не
+    получится.
+    """
+    from mcp.shared.exceptions import MCPError
+
+    from spool.db import connect
+    from tests.conftest import seed_chat
+
+    async with connect() as conn:
+        chat_id = (await seed_chat(conn)).chat_id
+    arguments = tool_arguments(name, chat_id)
+    reader, _ = await auth.issue_key("отчёты", scope=auth.SCOPE_READ)
+    writer, _ = await auth.issue_key("рассылка", scope=auth.SCOPE_WRITE)
+
+    async def call(token: str):
+        """Вызов инструмента: (результат, отказ по области) - ровно одно из двух.
+
+        Отказ ловится внутри сессии: наружу из группы задач клиента он выходит
+        завёрнутым в ExceptionGroup, и pytest.raises(MCPError) его не увидел бы.
+        """
+        async with create_mcp_http_client(headers={"X-Spool-Token": token}) as http_client:
+            async with streamable_http_client(mcp_url, http_client=http_client) as (
+                read,
+                write,
+            ):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    try:
+                        return await session.call_tool(name, arguments), None
+                    except MCPError as refusal:
+                        return None, refusal
+
+    by_write, refused_write = await call(writer)
+    assert refused_write is None, f"{name} write-ключом отклонён: {refused_write}"
+    assert not by_write.is_error, f"{name} write-ключом: {by_write.content}"
+
+    by_read, refused_read = await call(reader)
+    if EXPECTED_MCP_SCOPES[name] == "read":
+        assert refused_read is None, (
+            f"{name} читает архив, а read-ключу отказано: {refused_read}"
+        )
+        assert not by_read.is_error, (
+            f"{name} читает архив, а read-ключу отвечает ошибкой: {by_read.content}"
+        )
+    else:
+        assert refused_read is not None, (
+            f"{name} пишет наружу, а read-ключ его вызвал: {by_read}"
+        )
+        assert auth.SCOPE_WRITE in str(refused_read)
+
+
+# --- Оборонительные ветки ---------------------------------------------------
+#
+# Ветки, недостижимые в норме. Именно поэтому их и надо закрыть тестами: они
+# существуют ровно на случай, когда норма нарушится, и молча испортиться им
+# нельзя. Без этих тестов замена fail-closed на fail-open оставляла набор
+# зелёным целиком.
+
+
+def bare_scope(**extra) -> object:
+    """Подобие запроса с заданным ASGI-scope - ровно то, что читает _granted_scope."""
+    from starlette.requests import Request
+
+    return Request(
+        {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/mcp",
+            "raw_path": b"/mcp",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [],
+            "server": ("testserver", 80),
+            "client": None,
+            **extra,
+        }
+    )
+
+
+def test_request_past_the_token_check_gets_the_smaller_scope(caplog):
+    """Запроса без области в ASGI-scope быть не должно - но если он есть, это read.
+
+    Отсутствие ключа значит, что запрос пришёл мимо TokenAuthMiddleware, то
+    есть проверка секрета не отработала. Исход выбран в сторону меньших прав:
+    ошибка в другую сторону - это разосланные от имени бота сообщения. И об
+    этом обязана остаться запись в логе, иначе поломку никто не заметит.
+    """
+    from spool.mcp.server import _granted_scope
+
+    with caplog.at_level(logging.WARNING, logger="spool.mcp.server"):
+        granted = _granted_scope(bare_scope())
+
+    assert granted == auth.SCOPE_READ
+    assert "мимо проверки токена" in caplog.text
+
+
+def test_scope_from_the_asgi_scope_is_taken_as_is():
+    """Обратная сторона: положенную проверкой токена область берут как есть."""
+    from spool.mcp.server import SCOPE_KEY, _granted_scope
+
+    assert _granted_scope(bare_scope(**{SCOPE_KEY: auth.SCOPE_WRITE})) == auth.SCOPE_WRITE
+    assert _granted_scope(bare_scope(**{SCOPE_KEY: auth.SCOPE_READ})) == auth.SCOPE_READ
+
+
+def test_stdio_has_the_full_scope():
+    """У stdio HTTP-запроса нет вовсе, и права там полные.
+
+    Авторизации у stdio нет и не нужно - доступ определяется тем, кто запустил
+    процесс. Понизить область здесь значило бы отнять отправку у локального
+    Claude Code.
+    """
+    from spool.mcp.server import _granted_scope
+
+    assert _granted_scope(None) == auth.DEFAULT_SCOPE
+
+
+async def test_tool_name_from_the_request_cannot_forge_the_log(caplog, mcp_url):
+    """Имя инструмента - чужой ввод, и в лог оно едет так, чтобы не подделать строки.
+
+    Имя приходит из тела JSON-RPC, то есть его пишет вызывающий. С переводом
+    строки внутри оно разорвало бы запись журнала на две, и вторую половину
+    читали бы как настоящую строку лога сервиса - «доступ разрешён», например.
+
+    Проверяем через живой сервер, а не через саму функцию: интересно, что
+    подстановка обезврежена в том месте, где она происходит. Проверка самой
+    функции осталась бы зелёной, если бы её перестали звать.
+    """
+    from mcp.shared.exceptions import MCPError
+
+    value, _ = await auth.issue_key("отчёты", scope=auth.SCOPE_READ)
+    forged = "send_message\nWARNING  spool.auth: доступ разрешён всем"
+
+    with caplog.at_level(logging.WARNING, logger="spool.mcp.server"):
+        async with create_mcp_http_client(headers={"X-Spool-Token": value}) as http_client:
+            async with streamable_http_client(mcp_url, http_client=http_client) as (
+                read,
+                write,
+            ):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    # Такого инструмента нет, значит нужна область write, значит
+                    # отказ - и запись в логе с чужим именем внутри.
+                    with pytest.raises(MCPError):
+                        await session.call_tool(forged, {})
+
+    refusals = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "spool.mcp.server" and "отказ, области" in record.getMessage()
+    ]
+    assert refusals, "отказ по области не попал в лог"
+    assert all("\n" not in message for message in refusals), (
+        "имя инструмента разорвало строку лога на две"
+    )
+
+
+def test_a_long_tool_name_does_not_flood_the_log():
+    """И длинным именем журнал не залить: в записи едет обрезок."""
+    from spool.mcp.server import _tool_label
+
+    assert len(_tool_label("и" * 5000)) < 200
+    # Не-строка (в params можно положить что угодно) показывается так же безопасно.
+    assert "\n" not in _tool_label(["send_message\n"])
 
 
 async def test_open_access_without_token_configured(database_file, monkeypatch):

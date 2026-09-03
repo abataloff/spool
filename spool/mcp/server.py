@@ -50,6 +50,30 @@ DEFAULT_CONSUMER = "claude"
 #: соглашению ASGI о чужих ключах: свои имена там принято отделять пространством.
 SCOPE_KEY = "spool.scope"
 
+#: Сколько символов имени инструмента доезжает до лога и до текста отказа.
+#: Шестидесяти хватает на любое настоящее имя с запасом, а чужую простыню
+#: текста в журнал не пустит.
+MAX_TOOL_NAME_SHOWN = 60
+
+
+def _tool_label(name: object) -> str:
+    """Имя инструмента в виде, пригодном для лога и текста отказа.
+
+    Имя приезжает из тела JSON-RPC, то есть его пишет вызывающий. Подставленное
+    как есть, оно подделывает журнал: перевод строки внутри имени превращается
+    в отдельную строку лога, которую потом читают как настоящую запись сервиса.
+    Поэтому repr - в нём перевод строки остаётся видимым `\\n`, а не разрывом, -
+    и обрезка по длине, чтобы килобайтом чужого текста нельзя было залить лог.
+
+    Не-строку (в params можно положить что угодно) сначала приводим к repr:
+    сравнение с перечнем её всё равно не примет, а показать её надо так же
+    безопасно, как и строку.
+    """
+    text = name if isinstance(name, str) else repr(name)
+    if len(text) > MAX_TOOL_NAME_SHOWN:
+        text = text[:MAX_TOOL_NAME_SHOWN] + "…"
+    return repr(text)
+
 
 # Проверка области - на сервере, а не на HTTP-приложении: она нужна и stdio
 # (там просто всегда проходит), и любому будущему транспорту. Регистрация здесь,
@@ -200,10 +224,13 @@ class ScopeMiddleware:
             required = required_scope_for_tool(name if isinstance(name, str) else None)
             granted = _granted_scope(ctx.request)
             if not scope_allows(granted, required):
-                log.warning("MCP: отказ, области %s не хватает для %s", granted, name)
+                # Имя - чужой ввод, поэтому и в лог, и в текст отказа оно едет
+                # обрезанным и в repr: см. _tool_label.
+                label = _tool_label(name)
+                log.warning("MCP: отказ, области %s не хватает для %s", granted, label)
                 raise MCPError(
                     INVALID_REQUEST,
-                    f"Инструмент {name} требует ключа с областью {SCOPE_WRITE}, а ключ "
+                    f"Инструмент {label} требует ключа с областью {SCOPE_WRITE}, а ключ "
                     f"выпущен с областью {SCOPE_READ} - это доступ только на чтение.",
                 )
         return await call_next(ctx)
@@ -330,8 +357,8 @@ def run_http(host: str | None = None, port: int | None = None, path: str | None 
         async with connect() as conn:
             await ensure_schema(conn)
         # Ответ лежит в базе, поэтому отдельным вызовом: при пустом
-        # SPOOL_API_TOKEN выпущенные ключи не ограничивают ничего, и сказать об
-        # этом надо на старте.
+        # SPOOL_API_TOKEN выпущенные ключи границей доступа не служат, и
+        # сказать об этом надо на старте.
         await warn_if_keys_are_ignored()
 
     asyncio.run(_database_checks())

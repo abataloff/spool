@@ -6,6 +6,7 @@ MCP, - а не через resolve_scope напрямую: правило дос�
 """
 
 import asyncio
+import json
 import logging
 import os
 import shutil
@@ -514,9 +515,9 @@ def test_startup_warns_that_keys_are_ignored_without_config_token(
     """Пустой SPOOL_API_TOKEN при выпущенных ключах - состояние, о котором надо сказать.
 
     Режим без авторизации законен (дальше loopback с ним не пускают), но
-    выпущенные ключи в нём не ограничивают ничего: проходит и отозванный ключ, и
-    запрос вообще без заголовка. Администратор, убравший общий токен «раз есть
-    ключи», должен узнать об этом из лога, а не из чужого запроса.
+    границей доступа выпущенные ключи в нём не служат: проходит и отозванный
+    ключ, и запрос вообще без заголовка. Администратор, убравший общий токен
+    «раз есть ключи», должен узнать об этом из лога, а не из чужого запроса.
     """
     monkeypatch.setattr(settings, "api_token", "")
     issue("бухгалтерия")
@@ -529,9 +530,55 @@ def test_startup_warns_that_keys_are_ignored_without_config_token(
             assert get_chats(test_client, revoked_value).status_code == 200
             assert get_chats(test_client, "not-a-key").status_code == 200
 
-    assert "не ограничивают ничего" in caplog.text
+    assert "Границей доступа" in caplog.text
     # Считаем только действующие: отозванный и так ничего не значит.
     assert "выпущено: 1" in caplog.text
+
+
+def test_startup_warning_admits_that_a_read_key_is_still_limited(chat_id, monkeypatch, caplog):
+    """Предупреждение обязано назвать перекос, а не отделаться «не ограничивают».
+
+    С появлением областей формулировка «ключи ничего не ограничивают» стала
+    неправдой: область честно предъявленного ключа проверяется и в этом режиме.
+    Неограничен ровно тот, кто заголовок не прислал, - и человек, читающий
+    предупреждение, должен понять, что убрать заголовок значит получить больше
+    прав, а не меньше.
+    """
+    monkeypatch.setattr(settings, "api_token", "")
+    issue("отчёты", scope=auth.SCOPE_READ)
+
+    with caplog.at_level(logging.WARNING, logger="spool.auth"):
+        with TestClient(app):
+            pass
+
+    assert "read-ключ по-прежнему не отправляет" in caplog.text
+    assert "убрать заголовок" in caplog.text
+
+
+def test_without_config_token_a_read_key_is_the_only_thing_that_is_limited(
+    chat_id, monkeypatch
+):
+    """Тот самый перекос, живьём: без заголовка - права полные, с read-ключом - нет.
+
+    Выбор осознанный (см. resolve_scope): понизить область запроса без секрета
+    нельзя, не сломав сам режим без авторизации, а повысить область честного
+    ключа ради симметрии значило бы ошибиться в сторону разрешения. Тест
+    сторожит обе половины: пропадёт первая - молча сломается режим без
+    авторизации, пропадёт вторая - молча сломается обещание «read не отправляет».
+    """
+    monkeypatch.setattr(settings, "api_token", "")
+    reader, _ = issue("отчёты", scope=auth.SCOPE_READ)
+
+    with TestClient(app) as test_client:
+        without_header = test_client.post(
+            "/messages", json={"chat_id": chat_id, "text": "привет"}
+        )
+        with_read_key = send(test_client, reader, chat_id)
+
+    assert without_header.status_code == 200
+    assert with_read_key.status_code == 403
+    # В очередь легло ровно одно - то, что прошло без заголовка.
+    assert outbox_count() == 1
 
 
 def test_startup_is_silent_when_the_token_is_set(client, caplog):
@@ -541,7 +588,7 @@ def test_startup_is_silent_when_the_token_is_set(client, caplog):
         with TestClient(app):
             pass
 
-    assert "не ограничивают ничего" not in caplog.text
+    assert "Границей доступа" not in caplog.text
 
 
 def test_key_use_is_recorded_even_without_config_token(chat_id, monkeypatch):
@@ -812,33 +859,168 @@ async def test_config_token_sends_over_mcp(mcp_url):
         assert await scalar(conn, "SELECT COUNT(*) FROM outbox") == 1
 
 
-async def test_scope_belongs_to_the_request_not_to_the_session(mcp_url):
-    """Область берётся из запроса, а не из сессии, которую открыл другой ключ.
+# --- Область принадлежит запросу, а не сессии -------------------------------
+#
+# Главная гарантия PR, и проверить её можно только вручную, запрос за запросом.
+# Через ClientSession не выходит: момент фактической отправки нотификации
+# `notifications/initialized` не контролируется, и подмена заголовка успевает
+# раньше неё - с «первого» ключа уходит ровно один запрос, `initialize`, на
+# который проверка области вообще не смотрит (она смотрит только на tools/call).
+# Такой тест утверждает ровно то же, что «write-ключ отправляет», и остаётся
+# зелёным даже при области, залипшей на сессию.
+#
+# Поэтому здесь сырой HTTP: рукопожатие целиком (initialize и
+# notifications/initialized) уходит одним ключом, и только tools/call - другим.
 
-    Сессия streamable-http живёт дольше одного запроса, и область, запомненная
-    при её открытии, применялась бы ко всем последующим - в том числе к чужим.
-    Здесь read-ключ открывает сессию, а write-ключ ходит в неё же своим
-    запросом: у него отправка обязана работать.
+
+def mcp_headers(token: str, session_id: str | None = None) -> dict[str, str]:
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "X-Spool-Token": token,
+    }
+    if session_id is not None:
+        headers["Mcp-Session-Id"] = session_id
+    return headers
+
+
+def rpc_payload(response: httpx.Response) -> dict:
+    """Тело JSON-RPC из ответа транспорта: он отвечает потоком SSE, не JSON."""
+    for line in response.text.splitlines():
+        if line.startswith("data:"):
+            return json.loads(line[len("data:") :].strip())
+    raise AssertionError(f"в ответе нет данных SSE: {response.text!r}")
+
+
+async def open_mcp_session(url: str, token: str) -> str:
+    """Рукопожатие целиком одним ключом; возвращает Mcp-Session-Id.
+
+    Обе части рукопожатия - и запрос initialize, и нотификация о его
+    завершении - уходят до того, как управление вернётся вызывающему. В этом и
+    смысл: дальше сессия уже открыта, и следующий запрос можно послать чужим
+    ключом, не гадая, что успело уйти раньше.
     """
-    from mcp.client.session import ClientSession
-    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+    from mcp_types import LATEST_PROTOCOL_VERSION
 
+    async with httpx.AsyncClient() as client:
+        started = await client.post(
+            url,
+            headers=mcp_headers(token),
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": LATEST_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "тест", "version": "0"},
+                },
+            },
+        )
+        assert started.status_code == 200, started.text
+        session_id = started.headers["mcp-session-id"]
+
+        finished = await client.post(
+            url,
+            headers=mcp_headers(token, session_id),
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        assert finished.status_code == 202, finished.text
+    return session_id
+
+
+async def call_tool_raw(
+    url: str, token: str, session_id: str, name: str, arguments: dict
+) -> dict:
+    """tools/call в уже открытой сессии - своим заголовком, своим ключом."""
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            url,
+            headers=mcp_headers(token, session_id),
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            },
+        )
+    assert response.status_code == 200, response.text
+    return rpc_payload(response)
+
+
+async def test_read_key_cannot_send_in_a_session_opened_by_a_write_key(mcp_url):
+    """Опасное направление: сессию открыл write-ключ, вызов делает read.
+
+    Если область запоминается при открытии сессии, это настоящая эскалация:
+    держатель read-ключа переиспользует чужой Mcp-Session-Id и отправляет
+    сообщение. Проверяем и код отказа, и очередь: отказ обязан случиться до
+    записи, иначе воркер разберёт очередь и сообщение всё равно уйдёт.
+    """
     async with connect() as conn:
         seeded = await seed_chat(conn)
     reader, _ = await auth.issue_key("отчёты", scope=auth.SCOPE_READ)
     writer, _ = await auth.issue_key("рассылка", scope=auth.SCOPE_WRITE)
 
-    async with create_mcp_http_client(headers={"X-Spool-Token": reader}) as http_client:
-        async with streamable_http_client(mcp_url, http_client=http_client) as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                # Тот же клиент, но заголовок следующего запроса - от write-ключа.
-                http_client.headers["X-Spool-Token"] = writer
-                result = await session.call_tool(
-                    "send_message", {"chat_id": seeded.chat_id, "text": "привет"}
-                )
+    session_id = await open_mcp_session(mcp_url, writer)
+    answer = await call_tool_raw(
+        mcp_url,
+        reader,
+        session_id,
+        "send_message",
+        {"chat_id": seeded.chat_id, "text": "привет"},
+    )
 
-    assert not result.is_error
+    assert "error" in answer, f"read-ключ отправил через чужую сессию: {answer}"
+    assert auth.SCOPE_WRITE in answer["error"]["message"]
+    async with connect() as conn:
+        assert await scalar(conn, "SELECT COUNT(*) FROM outbox") == 0
+
+
+async def test_write_key_sends_in_a_session_opened_by_a_read_key(mcp_url):
+    """Безопасное направление: сессию открыл read-ключ, вызов делает write.
+
+    Обратная сторона того же правила, и без неё «область берётся из запроса»
+    доказано наполовину: залипание области на сессию ломало бы и это - у
+    write-ключа перестала бы работать отправка в сессии, открытой read-ключом.
+    """
+    async with connect() as conn:
+        seeded = await seed_chat(conn)
+    reader, _ = await auth.issue_key("отчёты", scope=auth.SCOPE_READ)
+    writer, _ = await auth.issue_key("рассылка", scope=auth.SCOPE_WRITE)
+
+    session_id = await open_mcp_session(mcp_url, reader)
+    answer = await call_tool_raw(
+        mcp_url,
+        writer,
+        session_id,
+        "send_message",
+        {"chat_id": seeded.chat_id, "text": "привет"},
+    )
+
+    assert "error" not in answer, f"write-ключу отказано в чужой сессии: {answer}"
+    async with connect() as conn:
+        assert await scalar(conn, "SELECT COUNT(*) FROM outbox") == 1
+
+
+async def test_the_first_key_of_a_session_is_not_the_one_that_is_checked(mcp_url):
+    """Отдельно - что подмена ключа посреди сессии вообще доезжает до сервера.
+
+    Без этого оба теста выше могли бы оказаться зелёными по скучной причине:
+    сервер отверг бы сессию с чужим ключом целиком (401), и до проверки области
+    дело бы не дошло. Здесь видно, что сессия жива и чужой ключ в ней работает
+    ровно в меру своей области - read-ключ читает.
+    """
+    async with connect() as conn:
+        seeded = await seed_chat(conn)
+    reader, _ = await auth.issue_key("отчёты", scope=auth.SCOPE_READ)
+    writer, _ = await auth.issue_key("рассылка", scope=auth.SCOPE_WRITE)
+
+    session_id = await open_mcp_session(mcp_url, writer)
+    answer = await call_tool_raw(
+        mcp_url, reader, session_id, "mark_read", {"chat_id": seeded.chat_id}
+    )
+
+    assert "error" not in answer, f"read-ключ не смог читать в чужой сессии: {answer}"
 
 
 # --- CLI --------------------------------------------------------------------
@@ -916,13 +1098,21 @@ def test_cli_add_defaults_to_write(migrated):
     assert "только чтение" not in result.output
 
 
-def test_cli_add_refuses_an_unknown_scope(migrated):
-    """Опечатка в области - отказ со списком допустимых, а не трейсбек из базы."""
+@pytest.mark.parametrize("scope", ["admin", "READ", " read", "read ", ""])
+def test_cli_add_refuses_an_unknown_scope(migrated, scope):
+    """Опечатка в области - отказ со списком допустимых, а не трейсбек из базы.
+
+    Пустая строка тут не для полноты списка: `spool keys add "$NAME" --scope
+    "$SCOPE"` с незаданной переменной - это обычный способ вызвать команду из
+    скрипта, и раньше он молча выпускал ключ с полным доступом. Единственное
+    место, где «ошибаться в сторону отказа» переворачивалось наоборот: опцию
+    задали, значение негодное, а команда сделала вид, что её не задавали.
+    """
     result = CliRunner().invoke(
-        cli_module.app, ["keys", "add", "странная", "--scope", "admin"]
+        cli_module.app, ["keys", "add", "странная", "--scope", scope]
     )
 
-    assert result.exit_code == 1
+    assert result.exit_code == 1, result.output
     assert "read" in result.output and "write" in result.output
     assert "Traceback" not in result.output
     # Ключ при этом не заведён: отказ до записи, а не после.
@@ -1049,14 +1239,20 @@ def test_cli_revoke_warns_when_the_value_is_also_the_config_token(migrated, monk
 
 def test_cli_list_says_that_keys_are_ignored_without_config_token(migrated, monkeypatch):
     """При пустом SPOOL_API_TOKEN «действует» в колонке состояния читалось бы как
-    «доступ ограничен этим ключом», чего нет: сервис пускает всех."""
+    «доступ ограничен этим ключом», чего нет: сервис пускает всех.
+
+    Текст тот же, что в логе на старте, и по той же причине называет перекос
+    поимённо: область у предъявленного ключа проверяется и здесь, так что
+    «ключи ничего не ограничивают» было бы неправдой.
+    """
     monkeypatch.setattr(settings, "api_token", "")
     issue("бухгалтерия")
 
     result = CliRunner().invoke(cli_module.app, ["keys", "list"])
 
     assert result.exit_code == 0, result.output
-    assert "ничего не ограничивают" in result.output
+    assert "получают полные права" in result.output
+    assert "read-ключ не отправляет" in result.output
 
 
 def test_cli_list_is_silent_when_the_token_is_set(migrated, monkeypatch):
@@ -1065,7 +1261,7 @@ def test_cli_list_is_silent_when_the_token_is_set(migrated, monkeypatch):
 
     result = CliRunner().invoke(cli_module.app, ["keys", "list"])
 
-    assert "ничего не ограничивают" not in result.output
+    assert "полные права" not in result.output
 
 
 def test_cli_list_without_keys_explains_how_to_add(migrated):
