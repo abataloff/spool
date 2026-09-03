@@ -1,11 +1,38 @@
-# Все три сервиса работают с одним файлом SQLite в ./data. Одновременный доступ
+# Все сервисы работают с одним файлом SQLite в ./data. Одновременный доступ
 # безопасен благодаря WAL и busy_timeout, но только пока все процессы на одной
 # машине: SQLite не работает по сети, сетевые ФС для файла базы не годятся.
 services:
+  # Миграции накатывает один одноразовый контейнер, а не каждый сервис при
+  # старте: пять процессов, одновременно выполняющих ALTER TABLE над одним
+  # файлом, - это гонка на ровном месте, а выигрыш нулевой. Остальные ждут его
+  # успешного завершения, поэтому обычный `docker compose up -d` сам делает всё
+  # в правильном порядке: сначала схема, потом сервисы.
+  #
+  # Это не удобство, а необходимость: с версии 0.4.0 сервис отказывается
+  # стартовать на базе, где накачены не все миграции пакета, - иначе он
+  # поднимался бы и падал позже, на первом запросе к новой таблице.
+  migrate:
+    build: .
+    command: migrate
+    env_file: .env
+    environment:
+      SPOOL_DATABASE_PATH: /app/data/spool.db
+      SPOOL_MEDIA_DIR: /app/data/media
+    volumes:
+      - ./data:/app/data
+    # Именно no: контейнер обязан отработать один раз и завершиться. С
+    # unless-stopped Docker перезапускал бы его бесконечно после каждого
+    # успешного выхода, а зависимые сервисы никогда бы не дождались условия
+    # service_completed_successfully.
+    restart: "no"
+
   # Единственный процесс, опрашивающий Telegram. Масштабировать нельзя:
   # параллельный getUpdates по тому же токену даёт 409 и теряет апдейты.
   collector:
     build: .
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     command: collect
     env_file: .env
     environment:
@@ -17,6 +44,9 @@ services:
 
   outbox:
     build: .
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     command: outbox
     env_file: .env
     environment:
@@ -32,6 +62,9 @@ services:
   # file_id у старых сообщений, такие записи уйдут в failed с причиной.
   media:
     build: .
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     command: media
     env_file: .env
     environment:
@@ -50,6 +83,9 @@ services:
   # требуется. Вход требует X-Spool-Token - тот же SPOOL_API_TOKEN, что у REST.
   mcp:
     build: .
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     command: mcp --http
     env_file: .env
     environment:
@@ -68,6 +104,9 @@ services:
 
   api:
     build: .
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     command: api
     env_file: .env
     environment:
