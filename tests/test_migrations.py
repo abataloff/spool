@@ -376,12 +376,26 @@ async def test_migration_from_the_future_does_not_hide_a_missing_one(partially_m
     """Лишняя миграция в базе не закрывает собой недостающую.
 
     Сравнение по количеству применённых («в базе столько же, сколько в пакете»)
-    на такой базе оказалось бы зелёным: две лишние ровно компенсируют две
-    недостающие. Поэтому сверяются множества имён, а не длины.
+    на такой базе оказалось бы зелёным: лишние из будущего ровно компенсируют
+    недостающие, счётчики сходятся. Поэтому сверяются множества имён, а не
+    длины.
+
+    Подделок ровно столько, сколько имён в MIGRATIONS_LEFT_UNAPPLIED, и
+    равенство счётчиков проверяется прямо здесь. Записанное руками число уже
+    разъезжалось с длиной списка, когда в него добавили миграцию: тест остался
+    зелёным, но проходил уже не по той причине, ради которой написан, - на CI
+    такое не видно вовсе.
     """
     async with connect() as conn:
-        await conn.execute("INSERT INTO schema_migrations (name) VALUES ('006_из_будущего.sql')")
-        await conn.execute("INSERT INTO schema_migrations (name) VALUES ('007_из_будущего.sql')")
+        for number, _ in enumerate(MIGRATIONS_LEFT_UNAPPLIED, start=len(migration_files()) + 1):
+            await conn.execute(
+                "INSERT INTO schema_migrations (name) VALUES (?)",
+                (f"{number:03d}_из_будущего.sql",),
+            )
+        assert await scalar(conn, "SELECT COUNT(*) FROM schema_migrations") == len(
+            migration_files()
+        ), "подделок не столько же, сколько недостающих: счётчики разъехались"
+
         with pytest.raises(RuntimeError) as excinfo:
             await ensure_schema(conn)
 
