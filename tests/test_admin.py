@@ -25,8 +25,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from spool import __version__, auth, repository
+from spool.admin import routes as admin_routes
 from spool.admin import throttle
-from spool.admin.routes import STATIC_FILES
+from spool.admin.routes import MAX_EXPIRES_DAYS, MAX_KEY_NAME_LENGTH, STATIC_FILES
 from spool.admin.session import COOKIE_NAME, hash_token
 from spool.api.app import app
 from spool.config import settings
@@ -1216,10 +1217,30 @@ def test_static_files_are_cacheable_by_the_browser(client):
 
         assert "immutable" in cache_control, name
         assert "max-age=31536000" in cache_control, name
+        # Запрет кеша страниц не имеет права доехать до статики: middleware в
+        # spool/api/app.py ставит SECURITY_HEADERS `update`'ом на весь /admin,
+        # и no-store в том словаре затёр бы эту строку целиком.
+        assert "no-store" not in cache_control, name
 
     body = client.get("/admin/login").text
     assert body.count("/admin/static/") == len(STATIC_FILES)
     assert f"?v={__version__}" in body, "ссылки на статику не разведены версией"
+
+
+@pytest.mark.parametrize("path", AUTHORIZED_PAGES)
+def test_pages_are_not_kept_in_any_browser_cache(logged_in, path):
+    """Страницы панели не кешируются - ни в дисковом кеше, ни в back/forward.
+
+    Без этого браузер штатно кладёт разметку к себе и рисует её по кнопке
+    «Назад», не спрашивая сервер вовсе. Для раздела «Интеграции» это прямое
+    расхождение с тем, что страница обещает: значение ключа, показанное «один
+    раз», возвращалось бы на экран из кеша, а осевшая на диске копия пережила
+    бы и отзыв сессии. Остальные страницы держат в разметке переписку и
+    CSRF-токен - им в кеше тоже не место.
+    """
+    client, _ = logged_in
+
+    assert client.get(path).headers["cache-control"] == "no-store", path
 
 
 # --- Ограничение попыток входа ---------------------------------------------
@@ -1841,3 +1862,311 @@ def test_the_page_asks_for_migrations_instead_of_falling(logged_in):
     assert "spool migrate" in response.text
     # Формы выпуска в этом состоянии быть не должно: выпускать некуда.
     assert "/admin/integrations/issue" not in response.text
+
+
+def test_the_answer_that_shows_the_key_forbids_the_browser_to_keep_it(logged_in):
+    """Ответ, в котором видно значение ключа, запрещено класть в кеш.
+
+    Это тот самый ответ, ради которого заголовок и заводился: он единственный
+    во всей панели содержит живой секрет. Проверяем именно его, а не только
+    пустую страницу раздела, - «Назад» возвращает человека ровно сюда.
+    """
+    client, csrf = logged_in
+
+    shown = client.post(
+        "/admin/integrations/issue",
+        data={"name": "воркер отчётов", "csrf_token": csrf},
+    )
+
+    assert len(KEY_VALUE.findall(shown.text)) == 1, "проверяем не тот ответ - значения в нём нет"
+    assert shown.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    "days",
+    ["99999999", "100000000000000000000", str(MAX_EXPIRES_DAYS + 1)],
+    ids=["overflow-in-datetime", "overflow-in-timedelta", "just-over-the-limit"],
+)
+def test_an_absurd_expiry_is_explained_instead_of_crashing(logged_in, days):
+    """Огромный срок - страница с объяснением, а не 500 с трейсбеком.
+
+    Зажатая клавиша в поле «дней» - обычное дело, а `datetime + timedelta` на
+    таких числах падает OverflowError. Ответом на опечатку обязана быть та же
+    страница, что и на «неделю».
+
+    TestClient пробрасывает необработанное исключение наружу, так что вернувшая
+    пятисотку ветка здесь не «ответит 500», а уронит сам тест.
+    """
+    client, csrf = logged_in
+
+    response = client.post(
+        "/admin/integrations/issue",
+        data={"name": "воркер отчётов", "expires_days": days, "csrf_token": csrf},
+    )
+
+    assert response.status_code == 400
+    assert db_scalar("SELECT COUNT(*) FROM integration_keys") == 0, "ключ всё-таки выпущен"
+    assert "Срок действия" in response.text, "отказ без объяснения"
+
+
+def test_the_largest_allowed_expiry_still_issues_a_key(logged_in):
+    """Граница не съезжает внутрь: сто лет - ещё разрешённый срок.
+
+    Без этой проверки MAX_EXPIRES_DAYS можно было бы уронить хоть до нуля, и
+    отказ на всём подряд остался бы зелёным.
+    """
+    client, csrf = logged_in
+
+    issue_key_through_the_panel(client, csrf, "долгожитель", days=str(MAX_EXPIRES_DAYS))
+
+    expires_at = from_db_time(db_scalar("SELECT expires_at FROM integration_keys"))
+    assert expires_at > datetime.now(UTC) + timedelta(days=MAX_EXPIRES_DAYS - 1)
+
+
+@pytest.mark.parametrize(
+    "days", ["+7", "1_0", "٥"], ids=["leading-plus", "underscore", "arabic-indic-digit"]
+)
+def test_the_expiry_field_means_exactly_what_it_says(logged_in, days):
+    """«Числом дней» - это ASCII-цифры, а не всё, что переварит int().
+
+    int() принимает «+7», «1_0» (это десять) и не-ASCII цифры: арабо-индийская
+    «٥» молча давала пятидневный ключ. Вреда в этом нет, но поле обещает одно,
+    а принимает другое.
+    """
+    client, csrf = logged_in
+
+    response = client.post(
+        "/admin/integrations/issue",
+        data={"name": "воркер отчётов", "expires_days": days, "csrf_token": csrf},
+    )
+
+    assert response.status_code == 400
+    assert db_scalar("SELECT COUNT(*) FROM integration_keys") == 0
+    assert "числом дней" in response.text
+
+
+def test_a_name_longer_than_the_limit_reaches_neither_base_nor_page(logged_in):
+    """Имя ключа ограничено сверху: сто тысяч символов не доезжают никуда.
+
+    Это не защита - форму заполняет тот же администратор, которому панель и так
+    принадлежит, - а опрятность: такое имя раздувало страницу списка до сотен
+    килобайт и оставалось в базе навсегда.
+    """
+    client, csrf = logged_in
+
+    response = client.post(
+        "/admin/integrations/issue",
+        data={"name": "я" * 100_000, "csrf_token": csrf},
+    )
+
+    assert response.status_code == 400
+    assert db_scalar("SELECT COUNT(*) FROM integration_keys") == 0
+    assert "Имя ключа" in response.text
+    assert "я" * 1_000 not in response.text, "негодное имя вернулось на страницу целиком"
+
+
+def test_a_name_of_the_largest_allowed_length_is_accepted(logged_in):
+    """Граница не съезжает внутрь: двести символов - ещё годное имя."""
+    client, csrf = logged_in
+
+    issue_key_through_the_panel(client, csrf, "я" * MAX_KEY_NAME_LENGTH)
+
+    assert db_scalar("SELECT LENGTH(name) FROM integration_keys") == MAX_KEY_NAME_LENGTH
+
+
+@pytest.mark.parametrize("what", ["issue", "revoke"])
+def test_the_actions_ask_for_migrations_instead_of_falling(logged_in, add_key, what):
+    """База без миграции 005 - те же 503 и та же команда, что и у страницы.
+
+    Раньше об этом состоянии внятно говорил только GET, а обе формы отвечали
+    голой пятисоткой. Попадают сюда из вкладки, открытой до отката схемы, или
+    после восстановления старого дампа - то есть ровно тогда, когда подсказка
+    про одну команду нужнее всего.
+    """
+    client, csrf = logged_in
+    key_id = add_key("работающая интеграция")
+    db_execute("DROP TABLE integration_keys")
+
+    if what == "issue":
+        response = client.post(
+            "/admin/integrations/issue",
+            data={"name": "воркер отчётов", "csrf_token": csrf},
+        )
+    else:
+        response = client.post(
+            f"/admin/integrations/{key_id}/revoke",
+            data={"csrf_token": csrf, "confirm": "yes"},
+        )
+
+    assert response.status_code == 503
+    assert "spool migrate" in response.text
+
+
+def test_an_unclaimed_value_stops_being_shown_when_its_time_is_up(logged_in, monkeypatch):
+    """Значение, за которым не пришли вовремя, больше не показывается.
+
+    Срок - обещание кода: секрету незачем лежать в памяти процесса до
+    перезапуска. Штатно значение забирает редирект через доли секунды, так что
+    проверить это можно только сдвинув сам срок.
+    """
+    client, csrf = logged_in
+    monkeypatch.setattr(admin_routes, "_issued_values", {})
+    monkeypatch.setattr(admin_routes, "ISSUED_VALUE_TTL", 0.0)
+
+    page = client.post(
+        "/admin/integrations/issue",
+        data={"name": "воркер отчётов", "csrf_token": csrf},
+    )
+
+    assert db_scalar("SELECT COUNT(*) FROM integration_keys") == 1, "ключ не выпущен"
+    assert KEY_VALUE.findall(page.text) == [], "просроченное значение всё-таки показано"
+
+
+def test_a_value_nobody_came_for_does_not_stay_in_memory(logged_in, monkeypatch):
+    """Невостребованное значение выметается, а не живёт до перезапуска.
+
+    Уборка идёт на следующем выпуске - планировщик ради словаря, в который
+    пишут по разу на ключ, был бы лишним. Значит и проверяется она вторым
+    выпуском: первый оставляет просроченный слот, второй обязан его убрать.
+    """
+    client, csrf = logged_in
+    monkeypatch.setattr(admin_routes, "_issued_values", {})
+    monkeypatch.setattr(admin_routes, "ISSUED_VALUE_TTL", 0.0)
+    client.post(
+        "/admin/integrations/issue",
+        data={"name": "первый", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert len(admin_routes._issued_values) == 1, "значение не легло в память - убирать нечего"
+
+    with TestClient(app, client=(OTHER_ADDRESS, 40000)) as other:
+        other_csrf = login(other)
+        other.post(
+            "/admin/integrations/issue",
+            data={"name": "второй", "csrf_token": other_csrf},
+            follow_redirects=False,
+        )
+        second_slot = hash_token(other.cookies[COOKIE_NAME])
+
+    assert list(admin_routes._issued_values) == [second_slot], (
+        "просроченное значение первой сессии осталось в памяти"
+    )
+
+
+def test_a_value_lost_to_a_restart_is_not_passed_over_in_silence(logged_in, monkeypatch):
+    """Перезапуск между выпуском и показом теряет значение - и страница говорит об этом.
+
+    Значение ждёт показа в памяти процесса, и перезапуск уносит его с собой:
+    строка в базе остаётся, ключ действует бессрочно, а показать его уже
+    нечем. Без пометки такой ключ выглядит в списке обычным - человек ушёл бы
+    искать значение, которого больше нет ни у кого.
+
+    Пометку носит cookie, а не память: она обязана пережить ровно тот
+    перезапуск, о котором рассказывает.
+    """
+    client, csrf = logged_in
+    monkeypatch.setattr(admin_routes, "_issued_values", {})
+    client.post(
+        "/admin/integrations/issue",
+        data={"name": "воркер отчётов", "csrf_token": csrf},
+        follow_redirects=False,
+    )
+    # Перезапуск сервиса: память, в которой ждало значение, ушла вместе с ним.
+    admin_routes._issued_values.clear()
+
+    page = client.get("/admin/integrations")
+
+    assert KEY_VALUE.findall(page.text) == [], "значение всё-таки нашлось"
+    assert "значение так и не показано" in page.text, "потеря значения осталась незамеченной"
+    assert f"#{only_key_id()}" in page.text, "не сказано, какой именно ключ отзывать"
+    # Пометка одноразовая, как и сам показ: повторять её на каждой загрузке
+    # раздела значило бы сделать её фоном, который перестают читать.
+    assert "значение так и не показано" not in client.get("/admin/integrations").text
+
+
+def test_a_value_that_was_shown_is_not_reported_as_lost(logged_in):
+    """Показанное значение не объявляется потерянным - иначе пометка врала бы.
+
+    Самая дорогая ошибка этой пометки - ложная тревога: человек, уже сохранивший
+    ключ, пошёл бы отзывать работающую интеграцию.
+    """
+    client, csrf = logged_in
+
+    shown = client.post(
+        "/admin/integrations/issue",
+        data={"name": "воркер отчётов", "csrf_token": csrf},
+    )
+
+    assert len(KEY_VALUE.findall(shown.text)) == 1, "значение не показано - проверять нечего"
+    assert "значение так и не показано" not in shown.text
+    assert "значение так и не показано" not in client.get("/admin/integrations").text
+
+
+# --- Границы ввода у `spool keys add` ---------------------------------------
+#
+# Живут в этом файле, а не рядом с остальными тестами CLI: границы срока и
+# имени - одно правило на два входа, форму панели и команду, и разъезжаться им
+# нельзя. Проверка команды стоит здесь же, чтобы правку границы было видно
+# сразу с обеих сторон.
+
+
+def run_keys_add(*args: str) -> Any:
+    """`spool keys add` с аргументами. Импорт внутри - как в остальных тестах CLI."""
+    from typer.testing import CliRunner
+
+    from spool import cli as cli_module
+
+    return CliRunner().invoke(cli_module.app, ["keys", "add", *args])
+
+
+@pytest.mark.parametrize(
+    "days",
+    ["99999999", "100000000000000000000", str(MAX_EXPIRES_DAYS + 1)],
+    ids=["overflow-in-datetime", "overflow-in-timedelta", "just-over-the-limit"],
+)
+def test_cli_explains_an_absurd_expiry_instead_of_printing_a_traceback(migrated, days):
+    """Тот же огромный срок в команде - строка с объяснением, а не трейсбек."""
+    result = run_keys_add("воркер отчётов", "--expires-days", days)
+
+    assert result.exit_code == 1
+    assert "Traceback" not in result.output, "команда упала, а не объяснилась"
+    assert "сто лет" in result.output
+    assert db_scalar("SELECT COUNT(*) FROM integration_keys") == 0
+
+
+def test_cli_still_issues_a_key_for_the_largest_allowed_expiry(migrated):
+    """Граница у команды та же, что у формы, и внутрь не съезжает."""
+    result = run_keys_add("долгожитель", "--expires-days", str(MAX_EXPIRES_DAYS))
+
+    assert result.exit_code == 0, result.output
+    assert db_scalar("SELECT COUNT(*) FROM integration_keys") == 1
+
+
+def test_cli_refuses_a_name_longer_than_the_limit(migrated):
+    """Длинное имя не доезжает до базы и через команду - иначе двери разъедутся."""
+    result = run_keys_add("я" * 100_000)
+
+    assert result.exit_code == 1
+    assert "Имя ключа" in result.output
+    assert db_scalar("SELECT COUNT(*) FROM integration_keys") == 0
+
+
+def test_the_limits_are_the_ones_the_readme_promises():
+    """Двести символов и сто лет - ровно те числа, что обещаны в README.
+
+    Тесты границ ссылаются на сами константы и потому переезжают вместе с ними:
+    `MAX_KEY_NAME_LENGTH = 10` оставлял и «двести символов принимаются», и «сто
+    тысяч не принимаются» зелёными - проверка ползла следом за дефектом.
+    README при этом пишет числа прямо, и разъехаться они могли молча.
+
+    Заодно это единственное место, где обе копии сверяются друг с другом: у
+    формы панели и у `spool keys add` границы свои (импорт стянул бы в CLI
+    fastapi, а в веб-процесс - typer), и разъехаться им нельзя.
+    """
+    from spool import cli as cli_module
+
+    assert (MAX_KEY_NAME_LENGTH, MAX_EXPIRES_DAYS) == (200, 36525)
+    assert (cli_module.MAX_KEY_NAME_LENGTH, cli_module.MAX_EXPIRES_DAYS) == (
+        MAX_KEY_NAME_LENGTH,
+        MAX_EXPIRES_DAYS,
+    ), "границы панели и команды разъехались"

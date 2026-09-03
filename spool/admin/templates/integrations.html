@@ -35,6 +35,20 @@
 </div>
 {% endif %}
 
+{% if lost %}
+{# Ключ выпущен, а значение показать нечем: процесс перезапустился ровно между
+   выпуском и показом, и значение жило только в его памяти. Молчать об этом
+   нельзя - строка в списке выглядит как обычный действующий ключ, и человек
+   ушёл бы искать значение, которого больше нет ни у кого. #}
+<div class="notice bad">
+  Ключ #{{ lost.id }} «{{ lost.name }}» выпущен, а его
+  <strong>значение так и не показано</strong>: сервис перезапустился между
+  выпуском и показом, а живёт оно только в памяти процесса - в базе лежит один
+  sha256. Ключ при этом действует и никогда не перестанет: отзовите его и
+  выпустите заново.
+</div>
+{% endif %}
+
 {% if error %}<div class="notice bad">{{ error }}</div>{% endif %}
 
 {% if not api_token_set %}
@@ -95,8 +109,11 @@
 <form method="post" action="/admin/integrations/issue" class="issue-form">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <p>
+    {# maxlength - подсказка браузеру, а не проверка: настоящую границу держит
+       обработчик (MAX_KEY_NAME_LENGTH), форму сюда шлют и мимо страницы. #}
     <label>Чей это ключ<br>
-      <input type="text" name="name" required placeholder="Claude Code на ноутбуке"></label>
+      <input type="text" name="name" required maxlength="200"
+             placeholder="Claude Code на ноутбуке"></label>
   </p>
   <p>
     <label>Срок действия, дней<br>
