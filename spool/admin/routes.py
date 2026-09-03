@@ -923,3 +923,119 @@ async def revoke_integration_key(
         )
     log.info("Панель: отозван ключ интеграции #%s", key_id)
     return RedirectResponse("/admin/integrations", status_code=303)
+
+
+# --- Сессии панели ----------------------------------------------------------
+#
+# До сих пор сессия гасилась только двумя способами: выход убивал свою, смена
+# SPOOL_ADMIN_PASSWORD - все разом. Забытая на чужом компьютере вкладка не
+# закрывалась ничем, кроме смены пароля, то есть ценой отключения и собственных
+# входов; посмотреть, сколько сессий вообще живо, можно было только запросом к
+# базе. Раздел закрывает обе дыры.
+
+#: Сколько символов user-agent показывается в списке. Строку присылает клиент,
+#: то есть это чужой ввод: от разметки его защищает автоэкранирование Jinja2 (и
+#: CSP панели вторым рубежом), а от распухшей на весь экран ячейки - вот эта
+#: граница. Двухсот символов хватает любому настоящему user-agent с запасом:
+#: самые многословные браузеры укладываются в полторы сотни.
+MAX_USER_AGENT_SHOWN = 200
+
+
+def _session_view(row: dict[str, Any], current_token_hash: str) -> dict[str, Any]:
+    """Строка списка сессий в том виде, в каком её видит страница.
+
+    Поля перечислены поимённо, а не отдаётся строка базы целиком, потому что в
+    ней лежат token_hash и csrf_token: первый - содержимое базы, которому на
+    экране не место, второй - настоящий секрет этой сессии, и напечатать его в
+    чужой строке значило бы раздать всем вошедшим ключ к формам друг друга.
+    Явный список делает их отсутствие свойством кода, а не обещанием шаблона.
+    """
+    user_agent = (row["user_agent"] or "").strip()
+    shown_agent = user_agent[:MAX_USER_AGENT_SHOWN]
+    if len(user_agent) > MAX_USER_AGENT_SHOWN:
+        shown_agent += "..."
+    return {
+        "public_id": admin_session.public_id(row["token_hash"]),
+        "created_at": _local_time(row["created_at"]),
+        "expires_at": _local_time(row["expires_at"]),
+        # «Не отмечалось», а не прочерк: пустая клетка читается как «мы не
+        # знаем», тогда как это точный факт - с наката миграции сессия ни разу
+        # не открывала панель.
+        "last_seen_at": (
+            _local_time(row["last_seen_at"]) if row["last_seen_at"] else "не отмечалось"
+        ),
+        # Адрес соединения, каким его видел вход, - тот же разобранный IP, что
+        # уходит в счётчик паузы (throttle.client_key). Присланного текста тут
+        # не бывает: X-Forwarded-For сервис не читает, пока не задан
+        # SPOOL_TRUSTED_PROXIES, а неразобранный адрес не пишется вовсе.
+        "remote_addr": row["remote_addr"] or "неизвестен",
+        "user_agent": shown_agent or "не указан",
+        # Своя сессия помечена, потому что кнопка на этой строке значит другое:
+        # это выход, а не отзыв чужого доступа.
+        "current": row["token_hash"] == current_token_hash,
+    }
+
+
+@router.get("/sessions")
+async def sessions_page(request: Request) -> Response:
+    session = await _current_session(request)
+    if not session:
+        return _login_redirect()
+    rows = await admin_session.list_sessions()
+    return _page(
+        request,
+        "sessions.html",
+        session,
+        sessions=[_session_view(row, session["token_hash"]) for row in rows],
+        session_hours=settings.admin_session_hours,
+    )
+
+
+@router.post("/sessions/{public_id}/close")
+async def close_admin_session(
+    request: Request, public_id: str, csrf_token: str = Form("")
+) -> Response:
+    """Гасит одну сессию. Свою - это и есть выход.
+
+    Подтверждения галочкой здесь нет, в отличие от отзыва ключа и отправки
+    сообщения. Промах мимо кнопки чинится входом по паролю: закрытая сессия не
+    ломает работающую интеграцию и не пишет живому человеку, - а лишний клик на
+    каждое закрытие стоил бы дороже этой ошибки.
+    """
+    session = await _current_session(request)
+    if not session:
+        return _login_redirect()
+    if not admin_session.csrf_ok(session, csrf_token):
+        return HTMLResponse("CSRF-токен не совпал, обновите страницу", status_code=403)
+
+    # Ищем по списку живых, а не запросом по имени: public_id - это хеш от
+    # token_hash, и обратно он не считается. Список короткий (это входы в
+    # панель, а не трафик), так что перебор здесь дешевле колонки в базе.
+    rows = await admin_session.list_sessions()
+    target = next(
+        (row for row in rows if admin_session.public_id(row["token_hash"]) == public_id), None
+    )
+    if target is None or not await admin_session.close_session(target["token_hash"]):
+        # Единственная причина - список на экране устарел: сессию уже закрыли
+        # из другой вкладки или она истекла сама.
+        return HTMLResponse(
+            "Такой сессии больше нет - она уже закрыта или истекла, обновите страницу",
+            status_code=404,
+        )
+
+    if target["token_hash"] == session["token_hash"]:
+        # Закрыли свою - значит, вышли. Дальше всё как в /admin/logout: cookie
+        # убираем, чтобы браузер не носил мёртвое значение до конца его срока,
+        # и уводим на форму входа.
+        log.info("Панель: закрыта своя сессия - это выход")
+        response = _login_redirect()
+        response.delete_cookie(admin_session.COOKIE_NAME)
+        return response
+    # В лог - когда сессия начиналась и с какого адреса, но не user_agent: его
+    # присылает клиент, и подделанная строка разошлась бы в журнале на
+    # несколько поддельных записей (та же причина, что у throttle.client_key).
+    log.info(
+        "Панель: закрыта сессия, начатая %s с адреса %s",
+        target["created_at"], target["remote_addr"] or "?",
+    )
+    return RedirectResponse("/admin/sessions", status_code=303)

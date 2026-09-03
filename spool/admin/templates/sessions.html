@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% set page = 'sessions' %}
+{% block title %}Сессии - spool{% endblock %}
+{% block content %}
+<h1>Сессии</h1>
+<p class="muted subtitle">
+  Открытые входы в панель. Каждый - это браузер, в котором кто-то ввёл
+  <code>SPOOL_ADMIN_PASSWORD</code>. Закрытие действует сразу: следующий же
+  запрос из той вкладки уводит на форму входа.
+</p>
+
+<div class="table-wrap">
+<table>
+  <tr>
+    <th>Начата</th><th>Последнее обращение</th><th>Истекает</th>
+    <th>Адрес</th><th>Браузер</th><th></th>
+  </tr>
+  {% for item in sessions %}
+  <tr>
+    <td class="muted">
+      {{ item.created_at }}
+      {# Своя сессия помечена: кнопка на этой строке значит выход, а не отзыв
+         чужого доступа. #}
+      {% if item.current %}<span class="pill ok">это вы</span>{% endif %}
+    </td>
+    <td class="muted">{{ item.last_seen_at }}</td>
+    <td class="muted">{{ item.expires_at }}</td>
+    <td class="muted">{{ item.remote_addr }}</td>
+    {# user-agent присылает клиент - это чужой ввод. В разметку он попадает
+       экранированным (автоэкранирование Jinja2), а длина обрезана в
+       _session_view: строка в мегабайт иначе растянула бы таблицу на весь
+       экран. #}
+    <td class="agent">{{ item.user_agent }}</td>
+    <td>
+      <form method="post" action="/admin/sessions/{{ item.public_id }}/close" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit">{{ "Выйти" if item.current else "Закрыть" }}</button>
+      </form>
+    </td>
+  </tr>
+  {% else %}
+  {# Пустым список не бывает: страницу смотрят из сессии, и она в нём есть.
+     Строка на случай, если он всё же окажется пуст, - молчащая таблица
+     выглядела бы поломкой. #}
+  <tr><td colspan="6" class="muted">Открытых сессий нет.</td></tr>
+  {% endfor %}
+</table>
+</div>
+
+<p class="muted small">
+  Сессия живёт {{ session_hours }} ч с момента входа
+  (<code>SPOOL_ADMIN_SESSION_HOURS</code>), после чего перестаёт действовать
+  сама. Закрыть свою - то же самое, что нажать «Выйти» в шапке. Смена
+  <code>SPOOL_ADMIN_PASSWORD</code> по-прежнему гасит все сессии разом; здесь
+  же гасится одна - например, забытая на чужом компьютере вкладка.
+</p>
+<p class="muted small">
+  Отметка последнего обращения обновляется не чаще раза в минуту на сессию:
+  запись в SQLite идёт под глобальной блокировкой, которой ждут коллектор и
+  воркеры, а страницы панели ходят сюда за каждой загрузкой и за каждым
+  обновлением блока статуса. Поэтому «только что» в этой колонке значит
+  «в пределах минуты». Адрес - адрес соединения, каким его видел вход: за
+  обратным прокси там будет прокси, пока не задан
+  <code>SPOOL_TRUSTED_PROXIES</code>.
+</p>
+{% endblock %}

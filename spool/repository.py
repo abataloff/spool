@@ -798,8 +798,54 @@ async def delete_admin_sessions_of_other_passwords(
     return cursor.rowcount
 
 
-async def delete_admin_session(conn: aiosqlite.Connection, token_hash: str) -> None:
-    await conn.execute("DELETE FROM admin_sessions WHERE token_hash = ?", (token_hash,))
+async def list_admin_sessions(
+    conn: aiosqlite.Connection, password_hash: str
+) -> list[dict[str, Any]]:
+    """Живые сессии текущего пароля - те же, что пускают в панель.
+
+    Условие повторяет get_admin_session без token_hash: список обязан
+    показывать ровно те входы, которые действуют. Протухшие и выданные при
+    другом пароле сюда не попадают - они уже никого не пускают, а строка в
+    списке с кнопкой «закрыть» обещала бы обратное.
+
+    Порядок по времени входа: сверху самый старый, и забытая неделю назад
+    вкладка не уезжает вниз при каждом новом входе.
+    """
+    async with conn.execute(
+        "SELECT * FROM admin_sessions"
+        " WHERE password_hash = ? AND expires_at > ?"
+        " ORDER BY created_at, token_hash",
+        (password_hash, now_db_time()),
+    ) as cursor:
+        rows = await cursor.fetchall()
+    return [row_to_dict(row) for row in rows]
+
+
+async def delete_admin_session(conn: aiosqlite.Connection, token_hash: str) -> bool:
+    """Гасит сессию. False - такой сессии уже нет.
+
+    Возвращаем признак, а не None: закрытие чужой сессии из панели обязано
+    отличать «закрыл» от «её и так не было» - вторая кнопка на той же строке
+    должна сказать, что список устарел, а не сделать вид, что сработала.
+    """
+    cursor = await conn.execute(
+        "DELETE FROM admin_sessions WHERE token_hash = ?", (token_hash,)
+    )
+    return cursor.rowcount > 0
+
+
+async def mark_admin_session_seen(conn: aiosqlite.Connection, token_hash: str) -> None:
+    """Отмечает обращение сессии.
+
+    Звать на каждый запрос страницы нельзя: это запись, а запись в SQLite идёт
+    под глобальной блокировкой, которой ждут коллектор и воркеры. Ровно из-за
+    этого колонку когда-то и убрали из схемы. Частоту ограничивает вызывающий -
+    см. spool.admin.session.load_session.
+    """
+    await conn.execute(
+        "UPDATE admin_sessions SET last_seen_at = ? WHERE token_hash = ?",
+        (now_db_time(), token_hash),
+    )
 
 
 async def purge_expired_admin_sessions(conn: aiosqlite.Connection) -> int:
