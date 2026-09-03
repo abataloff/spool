@@ -1,7 +1,7 @@
 """Ключи интеграций: выпуск, проверка на обоих входах, отзыв, срок и отметка использования.
 
 Проверка идёт через сами входы - TestClient для REST и настоящий сервер для
-MCP, - а не через token_is_valid напрямую: правило доступа общее у обоих, и
+MCP, - а не через resolve_scope напрямую: правило доступа общее у обоих, и
 интересно именно то, что ключ доезжает до сервиса заголовком и там срабатывает.
 """
 
@@ -34,9 +34,13 @@ from spool.migrate import migrate
 from tests.conftest import API_TOKEN, scalar, seed_chat
 
 
-def issue(name: str = "интеграция", expires_at: datetime | None = None) -> tuple[str, dict]:
+def issue(
+    name: str = "интеграция",
+    expires_at: datetime | None = None,
+    scope: str = auth.DEFAULT_SCOPE,
+) -> tuple[str, dict]:
     """Синхронная обёртка над выпуском ключа: тесты REST и CLI сами не async."""
-    return asyncio.run(auth.issue_key(name, expires_at))
+    return asyncio.run(auth.issue_key(name, expires_at, scope))
 
 
 def revoke(key_id: int) -> bool:
@@ -649,6 +653,194 @@ async def test_mcp_records_the_client_address(mcp_url):
     assert stored["last_used_ip"] == "127.0.0.1"
 
 
+# --- Область действия: read против write ------------------------------------
+#
+# Проверяется через сами входы: интересно не то, что функция вернула строку, а
+# то, что ключ с областью read доехал до сервиса и получил отказ на отправке,
+# продолжая при этом читать.
+
+
+def outbox_count() -> int:
+    """Сколько сообщений лежит в очереди отправки.
+
+    Кода ответа мало: отказ обязан случиться до записи в очередь, иначе
+    сообщение всё равно уйдёт - воркер разбирает очередь сам и про области
+    ничего не знает.
+    """
+
+    async def _run() -> int:
+        async with connect() as conn:
+            return await scalar(conn, "SELECT COUNT(*) FROM outbox")
+
+    return asyncio.run(_run())
+
+
+def send(client: TestClient, token: str, chat_id: int, text: str = "привет") -> httpx.Response:
+    return client.post(
+        "/messages",
+        json={"chat_id": chat_id, "text": text},
+        headers={"X-Spool-Token": token},
+    )
+
+
+def test_read_key_reads_everything_it_read_before(client, chat_id):
+    """Ключ с областью read продолжает читать весь архив.
+
+    Отдельным тестом от отказа на отправке: область, закрывшая заодно и чтение,
+    - это сломанная интеграция отчётов, а по одному «403 на отправке» этого не
+    видно.
+    """
+    value, _ = issue("отчёты", scope=auth.SCOPE_READ)
+    headers = {"X-Spool-Token": value}
+
+    assert client.get("/chats", headers=headers).status_code == 200
+    assert client.get(f"/chats/{chat_id}/messages", headers=headers).status_code == 200
+    assert client.get("/search?q=привет", headers=headers).status_code == 200
+    # Курсор чтения - тоже чтение, хоть и POST: он отмечает «докуда дочитано»
+    # и наружу ничего не отправляет.
+    cursor = client.post(
+        "/cursors",
+        json={"consumer": "отчёты", "chat_id": chat_id},
+        headers=headers,
+    )
+    assert cursor.status_code == 200
+
+
+def test_read_key_cannot_send_over_rest(client, chat_id):
+    """Отправка ключом с областью read отклоняется, и в очередь ничего не ложится."""
+    value, _ = issue("отчёты", scope=auth.SCOPE_READ)
+
+    response = send(client, value, chat_id)
+
+    # 403, а не 401: ключ верный, повторная авторизация ничего не изменит -
+    # не хватает прав, и чинится это выпуском ключа с областью write.
+    assert response.status_code == 403, response.text
+    assert "read" in response.json()["detail"]
+    assert outbox_count() == 0
+
+
+def test_write_key_sends_as_before(client, chat_id):
+    """Ключ с областью write работает как работал."""
+    value, _ = issue("воркер рассылки", scope=auth.SCOPE_WRITE)
+
+    assert send(client, value, chat_id).status_code == 200
+    assert outbox_count() == 1
+
+
+def test_config_token_sends_as_before(client, chat_id):
+    """SPOOL_API_TOKEN умел всё и умеет: обновление не отнимает возможности у
+    тех, кто ещё не переехал на ключи."""
+    assert send(client, API_TOKEN, chat_id).status_code == 200
+    assert outbox_count() == 1
+
+
+async def test_read_key_cannot_send_over_mcp(mcp_url):
+    """То же правило в MCP: инструмент отправки ключом с областью read не
+    работает, а чтение работает.
+
+    Настоящим клиентом MCP, а не сырым POST: отказ обязан доехать до
+    вызывающего как ошибка вызова, а не как обрыв сессии.
+    """
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+    from mcp.shared.exceptions import MCPError
+
+    async with connect() as conn:
+        seeded = await seed_chat(conn)
+    value, _ = await auth.issue_key("отчёты", scope=auth.SCOPE_READ)
+
+    async with create_mcp_http_client(headers={"X-Spool-Token": value}) as http_client:
+        async with streamable_http_client(mcp_url, http_client=http_client) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+
+                assert not (await session.call_tool("list_chats", {"unread_only": False})).is_error
+                # Курсор чтения read-ключу тоже доступен - он не пишет наружу.
+                cursor = await session.call_tool("mark_read", {"chat_id": seeded.chat_id})
+                assert not cursor.is_error
+
+                with pytest.raises(MCPError) as refusal:
+                    await session.call_tool(
+                        "send_message", {"chat_id": seeded.chat_id, "text": "привет"}
+                    )
+
+    assert auth.SCOPE_WRITE in str(refusal.value)
+    async with connect() as conn:
+        assert await scalar(conn, "SELECT COUNT(*) FROM outbox") == 0
+
+
+async def test_write_key_sends_over_mcp(mcp_url):
+    """Ключ с областью write отправляет через MCP как раньше."""
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+
+    async with connect() as conn:
+        seeded = await seed_chat(conn)
+    value, _ = await auth.issue_key("воркер рассылки", scope=auth.SCOPE_WRITE)
+
+    async with create_mcp_http_client(headers={"X-Spool-Token": value}) as http_client:
+        async with streamable_http_client(mcp_url, http_client=http_client) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                result = await session.call_tool(
+                    "send_message", {"chat_id": seeded.chat_id, "text": "привет"}
+                )
+
+    assert not result.is_error
+    async with connect() as conn:
+        assert await scalar(conn, "SELECT COUNT(*) FROM outbox") == 1
+
+
+async def test_config_token_sends_over_mcp(mcp_url):
+    """И конфиговый токен - тоже как раньше: у него область write."""
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+
+    async with connect() as conn:
+        seeded = await seed_chat(conn)
+
+    async with create_mcp_http_client(headers={"X-Spool-Token": API_TOKEN}) as http_client:
+        async with streamable_http_client(mcp_url, http_client=http_client) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                result = await session.call_tool(
+                    "send_message", {"chat_id": seeded.chat_id, "text": "привет"}
+                )
+
+    assert not result.is_error
+    async with connect() as conn:
+        assert await scalar(conn, "SELECT COUNT(*) FROM outbox") == 1
+
+
+async def test_scope_belongs_to_the_request_not_to_the_session(mcp_url):
+    """Область берётся из запроса, а не из сессии, которую открыл другой ключ.
+
+    Сессия streamable-http живёт дольше одного запроса, и область, запомненная
+    при её открытии, применялась бы ко всем последующим - в том числе к чужим.
+    Здесь read-ключ открывает сессию, а write-ключ ходит в неё же своим
+    запросом: у него отправка обязана работать.
+    """
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+
+    async with connect() as conn:
+        seeded = await seed_chat(conn)
+    reader, _ = await auth.issue_key("отчёты", scope=auth.SCOPE_READ)
+    writer, _ = await auth.issue_key("рассылка", scope=auth.SCOPE_WRITE)
+
+    async with create_mcp_http_client(headers={"X-Spool-Token": reader}) as http_client:
+        async with streamable_http_client(mcp_url, http_client=http_client) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                # Тот же клиент, но заголовок следующего запроса - от write-ключа.
+                http_client.headers["X-Spool-Token"] = writer
+                result = await session.call_tool(
+                    "send_message", {"chat_id": seeded.chat_id, "text": "привет"}
+                )
+
+    assert not result.is_error
+
+
 # --- CLI --------------------------------------------------------------------
 
 
@@ -695,6 +887,58 @@ def test_cli_add_refuses_non_positive_expiry(migrated):
 
     assert result.exit_code == 1
     assert "Traceback" not in result.output
+
+
+def test_cli_add_issues_a_read_key(migrated):
+    """`--scope read` выпускает ключ только на чтение и говорит об этом вслух.
+
+    Про ограничение сказано при выпуске не для красоты: без этой строки отказ
+    на отправке разбирают как поломку сервиса, а не как выданную область.
+    """
+    result = CliRunner().invoke(
+        cli_module.app, ["keys", "add", "отчёты", "--scope", "read"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert read_key(1)["scope"] == "read"
+    assert "область read" in result.output
+    assert "только чтение" in result.output
+
+
+def test_cli_add_defaults_to_write(migrated):
+    """Без --scope ключ умеет всё: он выдаётся взамен SPOOL_API_TOKEN, а тот
+    умел всё, - и человек, не знающий про области, не должен получить ключ,
+    который молча не отправляет."""
+    result = CliRunner().invoke(cli_module.app, ["keys", "add", "рассылка"])
+
+    assert result.exit_code == 0, result.output
+    assert read_key(1)["scope"] == "write"
+    assert "только чтение" not in result.output
+
+
+def test_cli_add_refuses_an_unknown_scope(migrated):
+    """Опечатка в области - отказ со списком допустимых, а не трейсбек из базы."""
+    result = CliRunner().invoke(
+        cli_module.app, ["keys", "add", "странная", "--scope", "admin"]
+    )
+
+    assert result.exit_code == 1
+    assert "read" in result.output and "write" in result.output
+    assert "Traceback" not in result.output
+    # Ключ при этом не заведён: отказ до записи, а не после.
+    assert all_keys() == []
+
+
+def test_cli_list_shows_the_scope(migrated):
+    """В списке видно, что ключ умеет: без области строка не отвечает на
+    вопрос «почему эта интеграция не отправляет»."""
+    issue("отчёты", scope=auth.SCOPE_READ)
+    issue("рассылка", scope=auth.SCOPE_WRITE)
+
+    listing = CliRunner().invoke(cli_module.app, ["keys", "list"]).output
+
+    assert "read" in key_line(listing, "отчёты")
+    assert "write" in key_line(listing, "рассылка")
 
 
 def test_cli_revoke_marks_the_key_and_reports_unknown_ids(migrated):

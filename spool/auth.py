@@ -12,6 +12,11 @@
 
 Ради обращения к базе проверка и объявлена асинхронной - вызывающая сторона от
 появления ключей не изменилась.
+
+Здесь же лежит и область действия ключа: какие операции он открывает. Таблицы
+областей стоят рядом с проверкой секрета сознательно - это единственный
+перечень пишущих операций на весь сервис, и оба входа сверяются с ним, а не
+каждый эндпоинт со своей копией правила.
 """
 
 import hashlib
@@ -68,6 +73,87 @@ USE_MARK_INTERVAL = 60.0
 #: счётчика городить межпроцессную синхронизацию вокруг отметки времени,
 #: которую читает человек глазами, не стоит.
 _use_marked_at: dict[int, float] = {}
+
+
+# --- Область действия -------------------------------------------------------
+#
+# Ключ открывает либо только чтение архива, либо ещё и запись. Разбиение грубое
+# и такое же, как в CHECK у миграции 005: тонкие права здесь никому не нужны, а
+# каждая лишняя область - это ещё одна колонка в голове у того, кто выпускает
+# ключ.
+
+#: Только чтение: список чатов, сообщения, поиск, вложения и курсоры чтения.
+#: Курсор - тоже чтение, хоть и запись в базу: он отмечает «докуда дочитано»
+#: своим потребителем и наружу, людям, ничего не отправляет.
+SCOPE_READ = "read"
+
+#: Чтение плюс запись наружу: отправка сообщений и действия с очередью исходящих.
+SCOPE_WRITE = "write"
+
+#: Все области. Порядок тот же, что в CHECK миграции 005.
+SCOPES = (SCOPE_READ, SCOPE_WRITE)
+
+#: Область у секретов, у которых её негде взять: SPOOL_API_TOKEN, режим без
+#: авторизации и stdio-транспорт MCP. Именно write, а не read: все они уже
+#: умеют всё, и появление проверки не имеет права молча урезать им права -
+#: обновление сервиса не должно ломать работающие интеграции.
+DEFAULT_SCOPE = SCOPE_WRITE
+
+#: Какая область нужна маршруту REST: (метод, шаблон пути) -> область.
+#: Шаблон, а не готовый путь: сверяется он с route.path, где параметры остаются
+#: в фигурных скобках, - иначе каждый chat_id был бы отдельной строкой таблицы.
+REST_SCOPES: dict[tuple[str, str], str] = {
+    ("GET", "/chats"): SCOPE_READ,
+    ("GET", "/chats/{chat_id}/messages"): SCOPE_READ,
+    ("GET", "/search"): SCOPE_READ,
+    ("GET", "/media/{media_id}"): SCOPE_READ,
+    ("POST", "/cursors"): SCOPE_READ,
+    ("POST", "/messages"): SCOPE_WRITE,
+}
+
+#: Какая область нужна инструменту MCP. Инструменты повторяют маршруты REST:
+#: правило доступа у входов общее, и разъезжаться таблицы не должны.
+MCP_SCOPES: dict[str, str] = {
+    "list_chats": SCOPE_READ,
+    "get_messages": SCOPE_READ,
+    "get_media_path": SCOPE_READ,
+    "search_messages": SCOPE_READ,
+    "mark_read": SCOPE_READ,
+    "send_message": SCOPE_WRITE,
+}
+
+
+def scope_allows(granted: str | None, required: str) -> bool:
+    """Хватает ли выданной области для операции.
+
+    write разрешает всё; любая другая область (в том числе незнакомая, если
+    она однажды заведётся в базе мимо CHECK) открывает только чтение. Незнакомое
+    значение трактуется как меньшие права, а не как большие: ошибка в сторону
+    отказа стоит одного письма в поддержку, ошибка в другую сторону - разосланных
+    от имени бота сообщений.
+    """
+    if granted == SCOPE_WRITE:
+        return True
+    return required == SCOPE_READ
+
+
+def required_scope_for_route(method: str, path: str) -> str:
+    """Область, нужная маршруту REST. Незнакомый маршрут требует write.
+
+    Умолчание именно write - это и есть защита от забывчивости: новый
+    пишущий эндпоинт, добавленный мимо REST_SCOPES, окажется закрыт для
+    read-ключей сам, ещё до того как кто-нибудь заметит пропуск. Обратное
+    умолчание открывало бы такой эндпоинт всем, и заметили бы это не сразу.
+    Что маршрут вообще попал в таблицу, проверяет тест: незнакомый маршрут
+    чтения иначе тихо перестал бы работать по read-ключу.
+    """
+    return REST_SCOPES.get((method.upper(), path), SCOPE_WRITE)
+
+
+def required_scope_for_tool(name: str | None) -> str:
+    """Область, нужная инструменту MCP. Незнакомый инструмент требует write -
+    по той же причине, что и незнакомый маршрут."""
+    return MCP_SCOPES.get(name or "", SCOPE_WRITE)
 
 
 def token_required() -> bool:
@@ -134,13 +220,18 @@ def hash_key(value: str) -> str:
 
 
 async def issue_key(
-    name: str, expires_at: datetime | None = None, scope: str = "write"
+    name: str, expires_at: datetime | None = None, scope: str = DEFAULT_SCOPE
 ) -> tuple[str, dict]:
     """Выпускает ключ: возвращает (значение, строка из базы).
 
     Единственное место, где рождается значение ключа, - поэтому и генерация, и
     хеширование, и запись собраны здесь, а не у вызывающих. Значение возвращается
     ровно один раз: в базе только хеш, и второй раз его взять неоткуда.
+
+    Область по умолчанию - DEFAULT_SCOPE, то есть write: ключ выпускается
+    взамен SPOOL_API_TOKEN, а тот умеет всё. Неизвестную область не пропустит
+    CHECK в схеме - отдельной проверки здесь нет намеренно, чтобы правило
+    осталось в одном месте.
     """
     value = generate_key()
     async with connect() as conn:
@@ -203,8 +294,12 @@ async def _mark_use(conn: aiosqlite.Connection, key_id: int, remote_addr: str | 
         await conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
 
 
-async def _integration_key_is_valid(provided: str, remote_addr: str | None) -> bool:
-    """Ищет действующий ключ в базе и отмечает его использование.
+async def _integration_key_scope(provided: str, remote_addr: str | None) -> str | None:
+    """Ищет действующий ключ в базе, отмечает использование и отдаёт его область.
+
+    None - такого действующего ключа нет; область возвращается ровно из строки
+    базы, а не приводится к известным значениям: решение «хватает ли её» одно
+    на весь сервис и живёт в scope_allows.
 
     В базу ходим на каждом запросе, ничего не кешируя: иначе отозванный ключ
     продолжал бы работать до перезапуска, а отзыв нужен именно тогда, когда
@@ -225,14 +320,22 @@ async def _integration_key_is_valid(provided: str, remote_addr: str | None) -> b
         # страхует от того, что сравнение в SQL однажды станет нестрогим
         # (другая collation, приведение типов, выборка по префиксу).
         if key is None or not constant_time_equals(key_hash, key["key_hash"]):
-            return False
+            return None
         if _should_mark_use(key["id"]):
             await _mark_use(conn, key["id"], remote_addr)
-    return True
+    return key["scope"]
 
 
-async def token_is_valid(provided: str | None, remote_addr: str | None = None) -> bool:
-    """Проверяет секрет из заголовка. При пустом SPOOL_API_TOKEN пускает всех.
+async def resolve_scope(provided: str | None, remote_addr: str | None = None) -> str | None:
+    """Проверяет секрет из заголовка и отдаёт область, которую он открывает.
+
+    None - секрет не принят, дальше пускать нельзя. Строка - принят, и это
+    ровно то, что ему разрешено; хватает ли её конкретной операции, решает
+    scope_allows у вызывающего. Одной функцией, а не «сначала пустить, потом
+    спросить права», потому что оба ответа берутся из одной и той же строки
+    базы: раздельные вызовы означали бы второй поход в неё на каждый запрос.
+
+    При пустом SPOOL_API_TOKEN пускает всех.
 
     Порядок: сначала SPOOL_API_TOKEN из конфига, потом ключ интеграции из базы.
     Не потому, что конфиговый токен главнее - вытеснить его как раз и должны
@@ -248,16 +351,22 @@ async def token_is_valid(provided: str | None, remote_addr: str | None = None) -
     лишь на половину вопроса.
     """
     expected = settings.api_token
+    # Конфиговому токену - DEFAULT_SCOPE, то есть write: он умел всё и до
+    # появления областей, и урезать его задним числом нельзя.
     if provided and expected and constant_time_equals(provided, expected):
-        return True
+        return DEFAULT_SCOPE
     # Ключ проверяется даже при пустом SPOOL_API_TOKEN, когда пускают всех:
     # интеграция, пришедшая со своим ключом, должна отметиться в списке
     # использованных, а не раствориться в анонимном потоке.
-    if provided and await _integration_key_is_valid(provided, remote_addr):
-        return True
-    # Пустой SPOOL_API_TOKEN - режим без авторизации, пускаем всех; законен ли
-    # он вообще, решает check_network_exposure на старте.
-    return not expected
+    if provided:
+        scope = await _integration_key_scope(provided, remote_addr)
+        if scope is not None:
+            return scope
+    # Пустой SPOOL_API_TOKEN - режим без авторизации, пускаем всех и не
+    # ограничиваем ничем; законен ли он вообще, решает check_network_exposure
+    # на старте, а о выпущенных при нём ключах предупреждает
+    # warn_if_keys_are_ignored.
+    return None if expected else DEFAULT_SCOPE
 
 
 def check_network_exposure(host: str, service: str, host_env: str) -> None:
@@ -286,7 +395,7 @@ async def count_live_keys() -> int:
 
     Нужна не проверке доступа, а честности состояния: см. warn_if_keys_are_ignored.
     Отсутствие таблицы отдельно не обрабатывается по той же причине, что и в
-    _integration_key_is_valid: вызывается это со старта входа, уже за
+    _integration_key_scope: вызывается это со старта входа, уже за
     ensure_schema, - до сюда база с недокаченными миграциями не доезжает.
     """
     async with connect() as conn:

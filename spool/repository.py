@@ -1099,7 +1099,7 @@ async def mark_integration_key_used(
 
     Звать на каждый запрос нельзя: это запись, а запись в SQLite берёт
     глобальную блокировку, которой ждут коллектор и воркеры. Частоту ограничивает
-    вызывающий - см. spool.auth.token_is_valid.
+    вызывающий - см. spool.auth.resolve_scope.
     """
     await conn.execute(
         "UPDATE integration_keys SET last_used_at = ?, last_used_ip = ? WHERE id = ?",
