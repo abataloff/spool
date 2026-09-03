@@ -86,12 +86,19 @@ def migrated(database_file: str) -> str:
 
 #: Миграции, которые фикстура partially_migrated намеренно не накатывает.
 #: Список, а не число: тексты отказов проверяются по именам файлов.
-MIGRATIONS_LEFT_UNAPPLIED = ("004_admin.sql", "005_integration_keys.sql")
+#: 006 обязана быть в этом списке не только ради полноты: она ALTER'ит
+#: admin_sessions, которую заводит 004, - оставшись в каталоге без неё, она
+#: упала бы на «no such table» вместо той поломки, которую фикстура изображает.
+MIGRATIONS_LEFT_UNAPPLIED = (
+    "004_admin.sql",
+    "005_integration_keys.sql",
+    "006_admin_sessions_last_seen.sql",
+)
 
 
 @pytest.fixture
 def partially_migrated(database_file: str, tmp_path, monkeypatch) -> str:
-    """База, докаченная до 003: 004 и 005 не применены.
+    """База, докаченная до 003: 004, 005 и 006 не применены.
 
     Ровно та установка, из-за которой заведены #12 и #32: `spool migrate` в
     образе отработал не до конца, часть таблиц на месте, - и старая проверка

@@ -13,6 +13,7 @@
 import asyncio
 import logging
 import re
+import shutil
 import sqlite3
 import time
 from collections.abc import Callable
@@ -26,9 +27,15 @@ from fastapi.testclient import TestClient
 
 from spool import __version__, auth, repository
 from spool.admin import routes as admin_routes
+from spool.admin import session as admin_session
 from spool.admin import throttle
-from spool.admin.routes import MAX_EXPIRES_DAYS, MAX_KEY_NAME_LENGTH, STATIC_FILES
-from spool.admin.session import COOKIE_NAME, hash_token
+from spool.admin.routes import (
+    MAX_EXPIRES_DAYS,
+    MAX_KEY_NAME_LENGTH,
+    MAX_USER_AGENT_SHOWN,
+    STATIC_FILES,
+)
+from spool.admin.session import COOKIE_NAME, hash_token, password_fingerprint, public_id
 from spool.api.app import app
 from spool.config import settings
 from spool.db import connect, from_db_time, transaction
@@ -55,6 +62,7 @@ PAGES = [
     "/admin/outbox",
     "/admin/media",
     "/admin/integrations",
+    "/admin/sessions",
 ]
 
 #: Страницы, доступные вошедшему. Страница чата проверяется отдельно - ей
@@ -66,10 +74,19 @@ AUTHORIZED_PAGES = [
     "/admin/outbox",
     "/admin/media",
     "/admin/integrations",
+    "/admin/sessions",
 ]
 
 #: Действия панели - все POST, все меняют состояние, все требуют CSRF-токен.
-ACTIONS = ["send", "outbox-retry", "outbox-cancel", "media-retry", "key-issue", "key-revoke"]
+ACTIONS = [
+    "send",
+    "outbox-retry",
+    "outbox-cancel",
+    "media-retry",
+    "key-issue",
+    "key-revoke",
+    "session-close",
+]
 
 #: Значение ключа интеграции в разметке: 64 шестнадцатеричных символа подряд.
 #: Ищем регуляркой, потому что проверяется именно то, что видит человек на
@@ -185,6 +202,75 @@ def logged_in(client) -> tuple[TestClient, str]:
 
 
 @pytest.fixture
+def second_client(chat_id, monkeypatch) -> TestClient:
+    """Второй «браузер»: своя банка cookie и свой адрес.
+
+    Именно клиент, а не строка в базе: тесты про точечное закрытие обязаны
+    проверять то, ради чего раздел написан, - что одна сессия перестала
+    открывать панель, а вторая продолжает. На вставленной руками строке
+    «перестала открывать» не проверишь: cookie к ней нет.
+    """
+    monkeypatch.setattr(settings, "admin_password", PASSWORD)
+    with TestClient(app, client=(OTHER_ADDRESS, 40001)) as test_client:
+        yield test_client
+
+
+def add_session(
+    *,
+    marker: str = "чужая вкладка",
+    user_agent: str | None = "Mozilla/5.0 (X11; Linux x86_64) Firefox/141.0",
+    remote_addr: str | None = OTHER_ADDRESS,
+    created_at: str = "2026-01-01 09:00:00",
+    expires_at: str = "2099-01-01 00:00:00",
+    last_seen_at: str | None = None,
+    password_hash: str | None = None,
+) -> str:
+    """Чужая сессия прямо в базе. Возвращает её token_hash.
+
+    Прямым INSERT, а не вторым входом, там где важно содержимое строки: время
+    входа, user-agent и отпечаток пароля форма входа берёт из запроса и из
+    настроек, а тестам нужны и заведомо старая сессия, и подделанный
+    user-agent, и сессия от прежнего пароля.
+    """
+    token_hash = hash_token(marker)
+    db_execute(
+        "INSERT INTO admin_sessions"
+        " (token_hash, csrf_token, password_hash, created_at, expires_at,"
+        "  user_agent, remote_addr, last_seen_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            token_hash,
+            f"csrf-{marker}",
+            password_fingerprint() if password_hash is None else password_hash,
+            created_at,
+            expires_at,
+            user_agent,
+            remote_addr,
+            last_seen_at,
+        ),
+    )
+    return token_hash
+
+
+def session_exists(token_hash: str) -> int:
+    return db_scalar(
+        "SELECT COUNT(*) FROM admin_sessions WHERE token_hash = ?", (token_hash,)
+    )
+
+
+@pytest.fixture(autouse=True)
+def forget_seen_marks() -> None:
+    """Отметки «эту сессию уже отмечали» не переезжают из теста в тест.
+
+    Словарь живёт в памяти процесса, а база у каждого теста своя. Значения
+    cookie случайные, так что случайно совпасть ключи не могут, но тесты, где
+    строка сессии вставлена руками с предсказуемым хешем, иначе зависели бы от
+    порядка запуска.
+    """
+    admin_session._seen_marked_at.clear()
+
+
+@pytest.fixture
 def add_outbox(chat_id) -> Callable[..., int]:
     """Запись в очереди исходящих в нужном статусе.
 
@@ -263,8 +349,14 @@ class Action:
 
 
 @pytest.fixture
-def action(request, chat_id, add_outbox, add_media, add_key) -> Action:
-    """Действие панели вместе со способом убедиться, что оно не применилось."""
+def action(request, client, chat_id, add_outbox, add_media, add_key) -> Action:
+    """Действие панели вместе со способом убедиться, что оно не применилось.
+
+    Зависимость от client не ради запросов: она гарантирует, что к моменту
+    сборки действия SPOOL_ADMIN_PASSWORD уже подменён, - иначе чужая сессия
+    для «закрыть» завелась бы с отпечатком другого пароля и не попала бы в
+    список живых, то есть проверять было бы нечего.
+    """
     kind = request.param
     if kind == "send":
         return Action(
@@ -293,6 +385,16 @@ def action(request, chat_id, add_outbox, add_media, add_key) -> Action:
             state=lambda: db_scalar(
                 "SELECT COALESCE(revoked_at, '-') FROM integration_keys WHERE id = ?", (key_id,)
             ),
+        )
+    if kind == "session-close":
+        token_hash = add_session(marker="сессия, которую никто не закрывал")
+        return Action(
+            path=f"/admin/sessions/{public_id(token_hash)}/close",
+            form={},
+            # Именно эта строка, а не общее число сессий: тест про чужой
+            # CSRF-токен по дороге входит и выходит сам, и счётчик менялся бы
+            # не от проверяемого действия.
+            state=lambda: session_exists(token_hash),
         )
     media_id = add_media(status="failed")
     return Action(
@@ -2100,6 +2202,356 @@ def test_a_value_that_was_shown_is_not_reported_as_lost(logged_in):
     assert len(KEY_VALUE.findall(shown.text)) == 1, "значение не показано - проверять нечего"
     assert "значение так и не показано" not in shown.text
     assert "значение так и не показано" not in client.get("/admin/integrations").text
+
+
+# --- Сессии панели: список, точечное закрытие и отметка обращения ------------
+#
+# Проверяем не «страница ответила 200», а последствия: закрытая сессия обязана
+# перестать открывать панель сразу, соседняя - продолжить, а отметка последнего
+# обращения обязана появляться, не превращая поток запросов в поток записей.
+
+
+@pytest.fixture
+def count_seen_writes(monkeypatch) -> Callable[[], int]:
+    """Считает записи отметки последнего обращения.
+
+    Считаем сами записи, а не смотрим на значение в колонке: время в базе
+    хранится с точностью до секунды, и сотня запросов подряд укладывается в
+    одну - неизменившееся значение ничего не доказало бы.
+    """
+    writes: list[str] = []
+    original = repository.mark_admin_session_seen
+
+    async def counting(conn, token_hash):
+        writes.append(token_hash)
+        await original(conn, token_hash)
+
+    monkeypatch.setattr(repository, "mark_admin_session_seen", counting)
+    return lambda: len(writes)
+
+
+def close_session_through_the_panel(
+    test_client: TestClient, csrf: str, token_hash: str, **kwargs: Any
+):
+    """Нажатие кнопки «закрыть» на строке сессии."""
+    return test_client.post(
+        f"/admin/sessions/{public_id(token_hash)}/close",
+        data={"csrf_token": csrf},
+        **kwargs,
+    )
+
+
+def test_the_list_shows_the_sessions_and_marks_the_one_you_are_in(logged_in):
+    """В списке видно, когда сессия начата, до каких пор жива и откуда пришла.
+
+    Своя помечена отдельно: кнопка на этой строке значит выход, а не отзыв
+    чужого доступа, и человек должен видеть разницу до нажатия.
+    """
+    client, _ = logged_in
+    add_session(remote_addr="198.51.100.7", user_agent="Firefox/141.0")
+
+    page = client.get("/admin/sessions").text
+
+    assert "198.51.100.7" in page, "не видно, с какого адреса вошли"
+    assert "Firefox/141.0" in page, "не видно, каким браузером вошли"
+    assert "01.01.2026" in page, "не видно, когда сессия начата"
+    assert "это вы" in page, "своя сессия не помечена"
+    assert page.count("/close") == 2, "закрыть можно не каждую сессию"
+
+
+def test_closing_another_session_stops_it_at_once_and_leaves_yours(client, second_client):
+    """Главное обещание раздела: одна сессия погасла, вторая продолжает работать.
+
+    Два «браузера» с разными банками cookie - то же, что два компьютера. Судим
+    по самой панели, а не по строке в базе: закрытие обещает не удалённую
+    строку, а то, что из той вкладки панель больше не открывается.
+    """
+    csrf = login(client)
+    login(second_client)
+    forgotten = hash_token(second_client.cookies[COOKIE_NAME])
+    assert second_client.get("/admin/", follow_redirects=False).status_code == 200
+
+    response = close_session_through_the_panel(client, csrf, forgotten, follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/admin/sessions"
+    assert second_client.get("/admin/", follow_redirects=False).status_code == 303, (
+        "закрытая сессия всё ещё открывает панель"
+    )
+    assert client.get("/admin/", follow_redirects=False).status_code == 200, (
+        "закрытие чужой сессии задело свою"
+    )
+    assert session_exists(forgotten) == 0
+
+
+def test_closing_your_own_session_is_a_logout(logged_in):
+    """Закрытие своей сессии выводит на форму входа - как кнопка «Выйти».
+
+    И убирает cookie: иначе браузер носил бы мёртвое значение до конца срока и
+    получал бы редирект на вход вместо панели, не понимая, почему.
+    """
+    client, csrf = logged_in
+    mine = hash_token(client.cookies[COOKIE_NAME])
+
+    response = close_session_through_the_panel(client, csrf, mine, follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/admin/login"
+    assert session_exists(mine) == 0, "своя сессия осталась в базе"
+    assert COOKIE_NAME not in client.cookies, "cookie сессии не убрана"
+    assert client.get("/admin/", follow_redirects=False).status_code == 303
+
+
+def test_a_session_that_is_already_gone_is_not_closed_twice(logged_in):
+    """Устаревший список - 404 с объяснением, а не молчаливый успех.
+
+    Сессию могли закрыть из другой вкладки или она истекла сама, и человек
+    должен узнать, что кнопка нажалась впустую.
+    """
+    client, csrf = logged_in
+    token_hash = add_session()
+    assert close_session_through_the_panel(client, csrf, token_hash).status_code == 200
+
+    again = close_session_through_the_panel(client, csrf, token_hash)
+
+    assert again.status_code == 404
+    assert "обновите страницу" in again.text
+
+
+def test_a_made_up_session_name_closes_nothing(logged_in):
+    """Имя сессии в адресе приходит из запроса - на выдуманное отвечаем 404."""
+    client, csrf = logged_in
+    mine = hash_token(client.cookies[COOKIE_NAME])
+
+    response = client.post(
+        "/admin/sessions/00000000000000000000000000000000/close", data={"csrf_token": csrf}
+    )
+
+    assert response.status_code == 404
+    assert session_exists(mine) == 1, "закрылась не та сессия"
+
+
+def test_the_list_shows_no_secrets_of_the_sessions(logged_in):
+    """На странице нет ни хеша cookie, ни чужого CSRF-токена.
+
+    Хеш - содержимое базы, из него cookie не восстановить, но и показывать его
+    незачем (то же правило, что у key_hash в «Интеграциях»). А вот чужой
+    csrf_token - настоящий секрет: напечатав его, панель раздала бы всем
+    вошедшим ключ к формам друг друга.
+    """
+    client, _ = logged_in
+    foreign = add_session()
+
+    page = client.get("/admin/sessions").text
+
+    assert foreign not in page, "показан хеш cookie чужой сессии"
+    assert hash_token(client.cookies[COOKIE_NAME]) not in page, "показан хеш своей cookie"
+    assert "csrf-чужая вкладка" not in page, "показан CSRF-токен чужой сессии"
+    assert public_id(foreign) in page, "закрыть чужую сессию нечем"
+
+
+def test_a_user_agent_that_pretends_to_be_markup_stays_text(logged_in):
+    """user-agent присылает клиент - на странице он обязан быть текстом.
+
+    Экранирование делает Jinja2, но проверяем именно результат: строка с тегом
+    приезжает от того, кто вошёл в панель, и это единственное место, где чужой
+    ввод попадает в разметку списка.
+    """
+    client, _ = logged_in
+    add_session(user_agent="<script>alert(1)</script>")
+
+    page = client.get("/admin/sessions").text
+
+    assert "<script>alert(1)</script>" not in page, "user-agent попал в разметку как тег"
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page, "user-agent потерялся вовсе"
+
+
+def test_a_user_agent_longer_than_the_limit_is_cut_before_the_page(logged_in):
+    """Длинный user-agent режется при показе, а не растягивает таблицу.
+
+    Строку присылает клиент, и её длину панель не выбирает: без границы
+    мегабайт из заголовка приезжал бы на страницу целиком.
+    """
+    client, _ = logged_in
+    add_session(user_agent="Ы" * (MAX_USER_AGENT_SHOWN * 10))
+
+    page = client.get("/admin/sessions").text
+
+    assert "Ы" * MAX_USER_AGENT_SHOWN in page, "user-agent обрезан слишком коротко"
+    assert "Ы" * (MAX_USER_AGENT_SHOWN + 1) not in page, "user-agent показан целиком"
+
+
+def test_dead_sessions_are_not_offered_for_closing(logged_in, monkeypatch):
+    """В списке только то, что действительно пускает в панель.
+
+    Протухшая сессия и сессия от прежнего пароля уже никого не пускают, а
+    строка с кнопкой «закрыть» обещала бы обратное - и человек считал бы, что
+    закрыл вход, которого и так не было.
+    """
+    client, _ = logged_in
+    expired = add_session(marker="протухшая", expires_at="2000-01-01 00:00:00")
+    old_password = add_session(marker="от прежнего пароля", password_hash="другой отпечаток")
+
+    page = client.get("/admin/sessions").text
+
+    assert public_id(expired) not in page, "протухшая сессия предлагается к закрытию"
+    assert public_id(old_password) not in page, "сессия прежнего пароля показана живой"
+
+
+def test_the_last_seen_mark_appears_but_not_on_every_request(client, count_seen_writes):
+    """Отметка последнего обращения пишется, но не на каждый запрос страницы.
+
+    Ровно из-за этого её когда-то и убрали из схемы: запись идёт под
+    BEGIN IMMEDIATE, то есть берёт глобальную блокировку записи SQLite, которой
+    ждут коллектор и воркеры, - а сессия проверяется на каждой странице панели
+    и на каждом обновлении блока статуса. Сотня запросов обязана дать одну
+    запись, а не сотню.
+    """
+    login(client)
+
+    for _ in range(100):
+        assert client.get("/admin/").status_code == 200
+
+    assert count_seen_writes() == 1, (
+        f"сотня запросов дала {count_seen_writes()} записей вместо одной"
+    )
+    assert db_scalar("SELECT last_seen_at FROM admin_sessions") is not None, (
+        "отметка не появилась вовсе - колонка снова мёртвая"
+    )
+
+
+def test_the_mark_comes_back_when_the_interval_is_over(client, count_seen_writes, monkeypatch):
+    """Через минуту отметка обновляется снова - иначе она врала бы про сессию.
+
+    Ждать в тесте настоящую минуту нечем, поэтому укорачиваем сам интервал: он
+    сверяется с константой при каждом обращении, так что прошлая отметка сразу
+    оказывается просроченной.
+    """
+    login(client)
+    client.get("/admin/")
+    assert count_seen_writes() == 1
+    db_execute("UPDATE admin_sessions SET last_seen_at = '2020-01-01 00:00:00'")
+
+    monkeypatch.setattr(admin_session, "SEEN_MARK_INTERVAL", 0)
+    client.get("/admin/")
+
+    assert count_seen_writes() == 2, "отметка не вернулась после интервала"
+    assert db_scalar("SELECT last_seen_at FROM admin_sessions") != "2020-01-01 00:00:00"
+
+
+def test_stale_marks_leave_the_dictionary(client, monkeypatch):
+    """Словарь отметок не растёт на каждый вход бесконечно.
+
+    Он живёт в памяти процесса до перезапуска, а ключ у него свой на каждую
+    сессию: без уборки это медленная, но настоящая утечка - по строке на
+    каждый вход за всё время работы сервиса.
+    """
+    login(client)
+    client.get("/admin/")
+    admin_session._seen_marked_at["отметка давно закрытой сессии"] = time.monotonic()
+
+    monkeypatch.setattr(admin_session, "SEEN_MARK_INTERVAL", 0)
+    client.get("/admin/")
+
+    assert "отметка давно закрытой сессии" not in admin_session._seen_marked_at, (
+        "отстоявшаяся отметка осталась в словаре"
+    )
+
+
+def test_a_busy_database_does_not_break_the_page(logged_in, monkeypatch, caplog):
+    """Не удалось отметить обращение - страница всё равно открывается.
+
+    Решение о доступе к этому моменту принято, а отметка справочная: ронять ею
+    панель нельзя. Запись идёт под глобальной блокировкой, и занятая база тут
+    - обычное дело, а не поломка.
+    """
+    client, _ = logged_in
+
+    async def busy(conn, token_hash):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(repository, "mark_admin_session_seen", busy)
+    admin_session._seen_marked_at.clear()
+
+    with caplog.at_level(logging.WARNING):
+        response = client.get("/admin/")
+
+    assert response.status_code == 200, "занятая база закрыла панель"
+    assert "Не удалось отметить обращение" in caplog.text, "про потерянную отметку промолчали"
+
+
+def test_the_last_seen_mark_survives_the_page_that_shows_it(logged_in):
+    """Отметка доезжает до страницы: колонка не просто пишется, но и читается.
+
+    Смысл возвращённой в схему колонки - именно этот столбец в списке; без
+    проверки «записали и показали» она снова стала бы мёртвой.
+    """
+    client, _ = logged_in
+    add_session(last_seen_at="2026-02-03 07:08:00")
+
+    page = client.get("/admin/sessions").text
+
+    assert "03.02.2026" in page, "отметка последнего обращения не показана"
+
+
+async def test_the_migration_keeps_a_populated_database(database_file, tmp_path, monkeypatch):
+    """006 накатывается на заполненную базу и ничего не теряет.
+
+    Боевой сценарий тот же, что у 003 и 005: архив наполняется давно, в панели
+    открыты сессии, выпущены ключи, - и обновление сервиса не имеет права ни
+    потерять сообщения, ни выкинуть человека из панели.
+    """
+    from spool import migrate as migrate_module
+
+    all_migrations = migrate_module.MIGRATIONS_DIR
+    before = tmp_path / "migrations_before_006"
+    before.mkdir()
+    for path in all_migrations.glob("*.sql"):
+        if path.name.startswith("006_"):
+            continue
+        shutil.copy(path, before)
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", before)
+
+    await migrate_module.migrate()
+    async with connect() as conn:
+        seeded = await seed_chat(conn)
+        await repository.enqueue_outbox(conn, seeded.chat_id, "ещё не ушло", "key-006")
+        await conn.execute(
+            "INSERT INTO admin_sessions"
+            " (token_hash, csrf_token, password_hash, created_at, expires_at, user_agent)"
+            " VALUES ('hash-1', 'csrf-1', 'fp-1', '2026-01-01 09:00:00',"
+            "         '2099-01-01 00:00:00', 'Firefox/141.0')"
+        )
+        await conn.execute(
+            "INSERT INTO integration_keys (name, key_hash, prefix)"
+            " VALUES ('воркер отчётов', 'hash-key-1', 'hash-key')"
+        )
+        async with conn.execute("PRAGMA table_info(admin_sessions)") as cursor:
+            columns = {row["name"] for row in await cursor.fetchall()}
+        assert "last_seen_at" not in columns, "колонка уже есть - тест проверяет не то"
+
+    # Именно setattr, а не monkeypatch.undo(): undo откатил бы заодно подмену
+    # пути к базе из фикстуры database_file - тест уехал бы на боевой файл.
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", all_migrations)
+    await migrate_module.migrate()
+
+    async with connect() as conn:
+        async with conn.execute("PRAGMA table_info(admin_sessions)") as cursor:
+            columns = {row["name"] for row in await cursor.fetchall()}
+        assert "last_seen_at" in columns, "006 не применилась"
+        assert await scalar(conn, "SELECT COUNT(*) FROM admin_sessions") == 1, (
+            "накат выкинул человека из панели"
+        )
+        assert await scalar(conn, "SELECT user_agent FROM admin_sessions") == "Firefox/141.0"
+        assert await scalar(conn, "SELECT last_seen_at FROM admin_sessions") is None, (
+            "старой сессии приписалось придуманное время обращения"
+        )
+        assert await scalar(conn, "SELECT text FROM outbox") == "ещё не ушло"
+        assert await scalar(conn, "SELECT name FROM integration_keys") == "воркер отчётов"
+        # Схема после наката рабочая: отметка и пишется, и читается.
+        async with transaction(conn):
+            await repository.mark_admin_session_seen(conn, "hash-1")
+        assert await scalar(conn, "SELECT last_seen_at FROM admin_sessions") is not None
 
 
 # --- Границы ввода у `spool keys add` ---------------------------------------

@@ -90,3 +90,11 @@ form.inline { display: inline; }
 /* Галочка подтверждения и кнопка отзыва - в одну строку внутри ячейки. */
 form.revoke { display: flex; gap: 0.5rem; align-items: center; white-space: nowrap; }
 form.revoke label { font-size: 0.85rem; color: var(--muted); }
+
+/* Раздел «Сессии». user-agent - самая длинная колонка таблицы и единственная,
+   где текст присылает клиент: даём ей переносить по символам и мельчим, чтобы
+   строка браузера не растягивала таблицу на весь экран. Длину дополнительно
+   режет MAX_USER_AGENT_SHOWN. */
+td.agent {
+  font-size: 0.85rem; color: var(--muted); word-break: break-all; max-width: 26rem;
+}
