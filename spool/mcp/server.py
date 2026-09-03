@@ -375,6 +375,13 @@ def run_http(host: str | None = None, port: int | None = None, path: str | None 
         host=host,
         port=port,
         log_level=settings.log_level.lower(),
+        # То же, что у REST (см. команду api в spool/cli.py): log_config=None
+        # означает «logging не трогать». Тогда uvicorn не заводит своих
+        # обработчиков и не отвязывает свои логгеры от корня - его записи и
+        # записи сервиса выходят одним потоком, в одном формате и по одному
+        # разу. Без этого строка «MCP слушает http://...» выше и строки
+        # uvicorn печатались бы двумя разными обработчиками.
+        log_config=None,
         proxy_headers=bool(trusted),
         forwarded_allow_ips=trusted or None,
     )
@@ -384,6 +391,10 @@ server.middleware.append(ScopeMiddleware())
 
 
 def main() -> None:
+    # Отметка живости, парная к «MCP слушает http://...» у сетевого входа: по
+    # ней в журнале клиента видно, что процесс поднялся и дошёл до транспорта,
+    # а не умер на импорте. Уходит в stderr - stdout здесь занят протоколом.
+    log.info("MCP слушает stdio")
     server.run()
 
 
