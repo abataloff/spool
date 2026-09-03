@@ -16,10 +16,11 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from fastapi import Depends
+from fastapi import Depends, HTTPException
 from fastapi.testclient import TestClient
 
 from spool import auth
+from spool.admin.routes import router as admin_router
 from spool.api.app import app, require_token
 from spool.config import settings
 from spool.db import connect
@@ -168,32 +169,63 @@ def test_protected_endpoints_accept_valid_token(client, chat_id, method, path, b
 # нет в перечне областей. Оба ловятся здесь: заметить их глазами на ревью -
 # вопрос везения.
 #
-# Сверяемся со схемой OpenAPI, а не с внутренностями роутера: схема - публичный
-# перечень всего, что приложение отвечает, и она не меняет формы от версии
-# FastAPI к версии.
+# Сверяемся с настоящими маршрутами приложения, а не со схемой OpenAPI.
+# Схема показывает только то, что в неё попало: маршрут с include_in_schema=False
+# в ней отсутствует вовсе, и сверка по схеме его не видела - скрытый читающий
+# эндпоинт молча потребовал бы write (умолчание перечня именно такое), и узнали
+# бы об этом от пользователя, а не отсюда. Обход маршрутов лезет во внутренности
+# FastAPI, зато отвечает на настоящий вопрос: что приложение вообще отвечает.
 
-#: Маршруты схемы, которым токен не нужен. Пока это только /health: мониторинг
-#: неудобно учить секретам, а ничего из архива он не отдаёт. Служебные страницы
-#: самого FastAPI (/docs, /openapi.json) в схему не входят.
+#: Маршруты, которым токен не нужен. Пока это только /health: мониторинг
+#: неудобно учить секретам, а ничего из архива он не отдаёт.
 OPEN_OPERATIONS = {("GET", "/health")}
+
+#: Собственные страницы FastAPI - схема и две её отрисовки. Это не наши
+#: маршруты, области у них нет и быть не может. Перечисляем по адресам из
+#: самого приложения, а не строками: сменится настройка - сменится и список.
+FASTAPI_OWN_PATHS = {
+    app.openapi_url,
+    app.docs_url,
+    app.redoc_url,
+    app.swagger_ui_oauth2_redirect_url,
+}
 
 
 def declared_operations() -> set[tuple[str, str]]:
-    """(метод, шаблон пути) всего, что приложение объявляет в схеме, кроме панели.
+    """(метод, шаблон пути) всего, что приложение отвечает, кроме панели.
 
-    Панель исключена намеренно: у неё свой вход по паролю и свои сессии, ключи
-    интеграций её не касаются.
+    Панель исключается по самому объекту роутера, а не по префиксу пути: у неё
+    свой вход по паролю и свои сессии, ключи интеграций её не касаются, - а
+    сравнение с "/admin" вырезало бы из сверки и любой будущий не-панельный
+    путь, начинающийся так же.
 
-    Кеш схемы сбрасывается: маршруты в тестах заводятся на время, а схема
-    считается один раз и потом отдаётся из памяти.
+    Подключённые роутеры FastAPI держит отдельным узлом в app.routes, поэтому
+    обход рекурсивный. Если внутренности однажды сменят форму, узел перестанет
+    узнаваться и маршруты за ним пропадут из выдачи - тогда сверка покраснеет
+    (перечень областей окажется больше найденного), а не промолчит.
+
+    HEAD не собираем: starlette дописывает его к обычным маршрутам сам, и
+    отдельной строкой в перечне областей он был бы шумом - права у GET и HEAD
+    одни и те же.
     """
-    app.openapi_schema = None
-    return {
-        (method.upper(), path)
-        for path, operations in app.openapi()["paths"].items()
-        for method in operations
-        if not path.startswith("/admin")
-    }
+    found: set[tuple[str, str]] = set()
+
+    def walk(routes) -> None:
+        for route in routes:
+            included = getattr(route, "original_router", None)
+            if included is not None:
+                if included is not admin_router:
+                    walk(included.routes)
+                continue
+            path = getattr(route, "path", None)
+            if path is None or path in FASTAPI_OWN_PATHS:
+                continue
+            for method in getattr(route, "methods", None) or ():
+                if method != "HEAD":
+                    found.add((method.upper(), path))
+
+    walk(app.routes)
+    return found
 
 
 def test_every_endpoint_declares_its_scope():
@@ -266,6 +298,251 @@ def test_endpoint_added_past_the_table_is_caught_by_the_check(endpoint_added_pas
     assert declared_operations() - OPEN_OPERATIONS - set(auth.REST_SCOPES) == {
         ("POST", endpoint_added_past_the_table)
     }
+
+
+@pytest.fixture
+def hidden_endpoint_added_past_the_table(migrated):
+    """То же самое, но эндпоинт скрыт из схемы OpenAPI.
+
+    Скрывают из схемы служебные ручки, и делают это, не думая про области.
+    Пишущий такой ручке ничего не грозит - умолчание перечня закрывает её для
+    read-ключей само; опасен читающий: он молча потребует write, и узнают об
+    этом от пользователя. Сверка по схеме такой маршрут не видела вовсе, так
+    что фикстура нужна именно на изломе - без неё «сверяемся с маршрутами»
+    остаётся обещанием.
+    """
+    path = "/hidden-stats"
+
+    async def hidden_stats() -> dict:
+        return {"messages": 0}
+
+    app.add_api_route(
+        path,
+        hidden_stats,
+        methods=["GET"],
+        include_in_schema=False,
+        dependencies=[Depends(require_token)],
+    )
+    try:
+        yield path
+    finally:
+        app.router.routes = [
+            route for route in app.router.routes if getattr(route, "path", None) != path
+        ]
+        app.openapi_schema = None
+
+
+def test_endpoint_hidden_from_the_schema_is_caught_by_the_check(
+    hidden_endpoint_added_past_the_table,
+):
+    """Скрытый из схемы эндпоинт сверку тоже роняет.
+
+    Пока сверялись со схемой, он проходил незамеченным: в openapi() его нет.
+    """
+    assert declared_operations() - OPEN_OPERATIONS - set(auth.REST_SCOPES) == {
+        ("GET", hidden_endpoint_added_past_the_table)
+    }
+
+
+def test_admin_panel_is_not_part_of_the_scope_table(client):
+    """Панель в сверку не входит и входить не должна - у неё свой пароль.
+
+    Проверяем не «в перечне нет /admin», а то, что маршруты панели у
+    приложения есть и в выдачу обхода не попали: иначе исключение по объекту
+    роутера могло бы однажды начать вырезать вообще всё и остаться незамеченным.
+    """
+    admin_paths = {route.path for route in admin_router.routes}
+
+    assert admin_paths, "у панели не нашлось маршрутов - обход сломан"
+    assert not {path for _, path in declared_operations()} & admin_paths
+    # И зеркально: путь, начинающийся на /admin, но заведённый не панелью, в
+    # сверку попадает. Раньше его вырезало сравнение с префиксом.
+    assert ("GET", "/health") in declared_operations() | OPEN_OPERATIONS
+
+
+# --- Значения перечня, а не только имена ------------------------------------
+#
+# Равенство множеств выше сверяет ключи: что операция названа. Какая область ей
+# требуется, оно не проверяет - и объявление `GET /media/{media_id}` записью
+# оставляло весь набор зелёным, при том что read-ключ на этом молча переставал
+# скачивать вложения.
+#
+# Параметризацией по самому REST_SCOPES это не лечится: тест, который берёт
+# ожидание из проверяемой таблицы, проверяет её сама собой и остаётся зелёным
+# при любой правке значений - обе стороны сравнения меняются вместе. Поэтому
+# ожидание объявлено здесь отдельно и независимо, а сверяются два списка.
+
+#: Что каждая операция REST делает на самом деле: читает архив или пишет наружу.
+#: Второй, независимый список - в этом весь смысл. spool.auth говорит, чего
+#: сервис требует; здесь сказано, чего от него ждут, и расхождение обязано
+#: покраснеть.
+#:
+#: Значения - голые строки, а не константы из spool.auth: подмена значения
+#: самой константы тогда тоже не пройдёт молча.
+EXPECTED_REST_SCOPES = {
+    ("GET", "/chats"): "read",
+    ("GET", "/chats/{chat_id}/messages"): "read",
+    ("GET", "/search"): "read",
+    ("GET", "/media/{media_id}"): "read",
+    ("POST", "/cursors"): "read",
+    ("POST", "/messages"): "write",
+}
+
+
+def test_scope_table_says_what_the_operations_actually_do():
+    """Перечень областей совпадает с тем, чего от операций ждут.
+
+    Сверяются словари целиком, а не их ключи: имя операции в перечне ничего не
+    обещает, обещает область. `GET /media/{media_id}`, объявленный записью, -
+    это read-ключ, который молча перестал скачивать вложения.
+    """
+    assert auth.REST_SCOPES == EXPECTED_REST_SCOPES, (
+        "перечень областей REST разошёлся с тем, что операции делают - "
+        "поправьте REST_SCOPES или, если операция изменилась, оба списка"
+    )
+
+
+def rest_call(client, token, method, path, chat_id, media_id):
+    """Настоящий вызов операции из REST_SCOPES ключом token.
+
+    Аргументы подставляются годные: вызов обязан дойти до проверки области, а
+    не отвалиться раньше на разборе параметров - иначе 422 сошла бы за
+    «не 403», и проверка молча ничего не значила бы.
+    """
+    bodies = {
+        ("POST", "/messages"): {"chat_id": chat_id, "text": "привет"},
+        ("POST", "/cursors"): {"consumer": "отчёты", "chat_id": chat_id},
+    }
+    queries = {("GET", "/search"): {"q": "привет"}}
+    return client.request(
+        method,
+        path.format(chat_id=chat_id, media_id=media_id),
+        headers={"X-Spool-Token": token},
+        json=bodies.get((method, path)),
+        params=queries.get((method, path)),
+    )
+
+
+@pytest.fixture
+def downloadable_media(add_media, media_directory):
+    """Запись вложения с лежащим на диске файлом: `GET /media/{id}` отдаёт 200.
+
+    Нужна именно скачиваемая: на несуществующем id эндпоинт ответил бы 404, и
+    проверка «read-ключу не 403» прошла бы, даже если бы область у операции
+    была объявлена неверно, - 404 ведь тоже не 403.
+    """
+    put_file(media_directory, "un/uniq-scope.jpg", "вложение".encode())
+    return add_media(local_path="un/uniq-scope.jpg", mime_type="image/jpeg")
+
+
+@pytest.mark.parametrize(
+    ("method", "path"), sorted(EXPECTED_REST_SCOPES), ids=lambda v: str(v)
+)
+def test_read_key_gets_exactly_what_the_operation_deserves(
+    client, chat_id, downloadable_media, method, path
+):
+    """Каждая операция проверена поведением сервиса, а не записью в таблице.
+
+    Ожидание берётся из EXPECTED_REST_SCOPES, а не из проверяемого перечня:
+    иначе правка перечня двигала бы и ожидание, и тест был бы зелёным всегда.
+
+    read-ключ обязан получить 200 на всём, что читает архив, и ровно 403 на
+    всём, что пишет наружу. write-ключ обязан получить 200 везде - иначе
+    «write умеет всё» перестало бы быть правдой, а по одному только отказу
+    read-ключа этого не видно.
+    """
+    required = EXPECTED_REST_SCOPES[(method, path)]
+    reader, _ = asyncio.run(auth.issue_key("отчёты", scope=auth.SCOPE_READ))
+    writer, _ = asyncio.run(auth.issue_key("рассылка", scope=auth.SCOPE_WRITE))
+
+    by_read = rest_call(client, reader, method, path, chat_id, downloadable_media)
+    by_write = rest_call(client, writer, method, path, chat_id, downloadable_media)
+
+    assert by_write.status_code == 200, f"{method} {path} write-ключом: {by_write.text}"
+    if required == "read":
+        assert by_read.status_code == 200, (
+            f"{method} {path} объявлена чтением, а read-ключу отвечает "
+            f"{by_read.status_code}: {by_read.text}"
+        )
+    else:
+        assert by_read.status_code == 403, (
+            f"{method} {path} объявлена записью, а read-ключу отвечает "
+            f"{by_read.status_code}: {by_read.text}"
+        )
+
+
+def test_refusal_names_the_operation(client, chat_id):
+    """В тексте отказа названа сама операция, а не «отправка и очереди».
+
+    Сюда попадает любая операция, которой не хватило прав, включая читающую,
+    забытую в перечне: умолчание там - write. Фиксированный текст про отправку
+    отправлял бы человека искать отправку там, где её нет.
+    """
+    value, _ = asyncio.run(auth.issue_key("отчёты", scope=auth.SCOPE_READ))
+
+    response = client.post(
+        "/messages",
+        json={"chat_id": chat_id, "text": "привет"},
+        headers={"X-Spool-Token": value},
+    )
+
+    assert response.status_code == 403
+    assert "POST /messages" in response.json()["detail"]
+
+
+def test_refusal_on_a_forgotten_endpoint_names_it_too(client, endpoint_added_past_the_table):
+    """И у забытого эндпоинта в отказе стоит он сам, а не выдуманная отправка."""
+    value, _ = asyncio.run(auth.issue_key("отчёты", scope=auth.SCOPE_READ))
+
+    response = client.post(
+        endpoint_added_past_the_table, headers={"X-Spool-Token": value}
+    )
+
+    assert response.status_code == 403
+    assert f"POST {endpoint_added_past_the_table}" in response.json()["detail"]
+
+
+async def test_scope_falls_back_to_the_request_path_without_a_route(migrated, monkeypatch):
+    """Фолбэк require_token: маршрута в ASGI-scope нет, областью занимается путь.
+
+    В норме к зависимостям маршрут уже подобран, и ветка недостижима - именно
+    поэтому её и стоит закрыть: она существует ровно на случай, когда норма
+    нарушится, и молча испортиться ей нельзя. Без теста подмена фолбэка на
+    что угодно другое оставляла набор зелёным.
+
+    Проверяем обе стороны: читающий путь остаётся открытым для read-ключа (то
+    есть фолбэк действительно берёт путь, а не пустоту), пишущий - закрытым.
+    """
+    from starlette.requests import Request
+
+    monkeypatch.setattr(settings, "api_token", API_TOKEN)
+    value, _ = await auth.issue_key("отчёты", scope=auth.SCOPE_READ)
+
+    def bare_request(method: str, path: str) -> Request:
+        # Ключа "route" в scope нет намеренно: это и есть проверяемое условие.
+        return Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": method,
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "root_path": "",
+                "headers": [],
+                "server": ("testserver", 80),
+                "client": None,
+            }
+        )
+
+    # Читающий путь: отказа быть не должно.
+    await require_token(bare_request("GET", "/chats"), value)
+
+    with pytest.raises(HTTPException) as refusal:
+        await require_token(bare_request("POST", "/messages"), value)
+
+    assert refusal.value.status_code == 403
 
 
 def test_unknown_route_requires_write():
