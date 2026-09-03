@@ -15,7 +15,9 @@ from spool.admin.routes import router as admin_router
 from spool.auth import (
     check_network_exposure,
     check_token_is_transferable,
-    token_is_valid,
+    required_scope_for_route,
+    resolve_scope,
+    scope_allows,
     warn_if_keys_are_ignored,
 )
 from spool.config import settings
@@ -28,6 +30,14 @@ logger = logging.getLogger(__name__)
 async def require_token(
     request: Request, x_spool_token: str | None = Header(default=None)
 ) -> None:
+    """Секрет и его область - одной зависимостью на весь защищённый роутер.
+
+    Область проверяется здесь, а не в эндпоинтах, ровно затем, чтобы её нельзя
+    было забыть: перечень операций лежит в spool.auth рядом с определением
+    области, и незнакомому маршруту там требуется write. Новый пишущий
+    эндпоинт, добавленный в этот роутер мимо перечня, оказывается закрыт для
+    read-ключей сам.
+    """
     # Сама проверка живёт в spool.auth: то же правило применяет MCP по сети,
     # и разъехаться они не должны.
     #
@@ -36,8 +46,32 @@ async def require_token(
     # request.client бывает None (например, при вызове через ASGI без
     # транспорта), поэтому берём его аккуратно.
     remote_addr = request.client.host if request.client else None
-    if not await token_is_valid(x_spool_token, remote_addr):
+    granted = await resolve_scope(x_spool_token, remote_addr)
+    if granted is None:
         raise HTTPException(status_code=401, detail="Неверный или отсутствующий X-Spool-Token")
+
+    # Шаблон маршрута, а не request.url.path: в перечне областей у пути
+    # параметры стоят в фигурных скобках, и сверять с ним готовый /chats/17/...
+    # бессмысленно. К зависимостям маршрут уже подобран, так что route в scope
+    # есть; фолбэк на сам путь оставлен на случай, если однажды не окажется, -
+    # он тоже промахнётся мимо перечня, то есть потребует write, а не откроет
+    # эндпоинт всем.
+    route = request.scope.get("route")
+    path = getattr(route, "path", request.url.path)
+    required = required_scope_for_route(request.method, path)
+    if not scope_allows(granted, required):
+        # 403, а не 401: секрет верный и повторная авторизация ничего не
+        # изменит - у ключа просто нет таких прав. 401 отправил бы клиента
+        # искать проблему в самом ключе, а чинится это выпуском ключа с
+        # областью write.
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Ключ выпущен с областью read - это доступ только на чтение. "
+                "Отправка сообщений и действия с очередями требуют ключа с "
+                "областью write."
+            ),
+        )
 
 
 @asynccontextmanager

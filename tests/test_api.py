@@ -3,6 +3,9 @@
 Тесты синхронные: TestClient сам крутит приложение вместе с lifespan, а тот
 проверяет, что база доступна и миграции накачены.
 
+Здесь же живёт сверка маршрутов с перечнем областей: без неё защита разъедется
+на первом же новом эндпоинте, и заметят это не сразу.
+
 Сюда же добавлены проверки MCP-инструмента get_media_path: он решает ровно ту
 же задачу, что и /media - выдать потребителю файл по записи в БД, - и обязан
 так же не выпускать его за каталог медиа. Держать эти проверки рядом
@@ -13,9 +16,11 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from fastapi import Depends
 from fastapi.testclient import TestClient
 
-from spool.api.app import app
+from spool import auth
+from spool.api.app import app, require_token
 from spool.config import settings
 from spool.db import connect
 from spool.mcp.server import get_media_path
@@ -153,6 +158,119 @@ def test_protected_endpoints_accept_valid_token(client, chat_id, method, path, b
     response = client.request(method, path, json=body, headers={"X-Spool-Token": API_TOKEN})
 
     assert response.status_code == 200, f"{path} с верным токеном: {response.text}"
+
+
+# --- Перечень маршрутов и областей ------------------------------------------
+#
+# Область проверяется одной зависимостью на весь защищённый роутер, а перечень
+# операций лежит в spool.auth. Молча ломаются от этого две вещи: эндпоинт,
+# добавленный мимо роутера (он тогда вообще без токена), и эндпоинт, которого
+# нет в перечне областей. Оба ловятся здесь: заметить их глазами на ревью -
+# вопрос везения.
+#
+# Сверяемся со схемой OpenAPI, а не с внутренностями роутера: схема - публичный
+# перечень всего, что приложение отвечает, и она не меняет формы от версии
+# FastAPI к версии.
+
+#: Маршруты схемы, которым токен не нужен. Пока это только /health: мониторинг
+#: неудобно учить секретам, а ничего из архива он не отдаёт. Служебные страницы
+#: самого FastAPI (/docs, /openapi.json) в схему не входят.
+OPEN_OPERATIONS = {("GET", "/health")}
+
+
+def declared_operations() -> set[tuple[str, str]]:
+    """(метод, шаблон пути) всего, что приложение объявляет в схеме, кроме панели.
+
+    Панель исключена намеренно: у неё свой вход по паролю и свои сессии, ключи
+    интеграций её не касаются.
+
+    Кеш схемы сбрасывается: маршруты в тестах заводятся на время, а схема
+    считается один раз и потом отдаётся из памяти.
+    """
+    app.openapi_schema = None
+    return {
+        (method.upper(), path)
+        for path, operations in app.openapi()["paths"].items()
+        for method in operations
+        if not path.startswith("/admin")
+    }
+
+
+def test_every_endpoint_declares_its_scope():
+    """Каждый эндпоинт назван в перечне областей - и наоборот.
+
+    Это и есть тот тест, без которого защита разъезжается. Новый эндпоинт,
+    добавленный мимо REST_SCOPES, ведёт себя по-разному в зависимости от того,
+    что он делает: пишущий тихо работает (в перечне его нет - значит нужна
+    область write), а читающий так же тихо перестаёт работать по read-ключу.
+    Оба случая обнаруживаются не сразу, поэтому - равенство множеств, которое
+    заодно ловит строку, оставшуюся в перечне от удалённого маршрута.
+    """
+    assert declared_operations() - OPEN_OPERATIONS == set(auth.REST_SCOPES), (
+        "маршруты REST и перечень областей в spool.auth разошлись - "
+        "допишите эндпоинт в REST_SCOPES (и в PROTECTED в этом файле)"
+    )
+
+
+@pytest.mark.parametrize(("method", "path"), sorted(auth.REST_SCOPES), ids=lambda v: str(v))
+def test_every_declared_route_asks_for_a_token(client, chat_id, method, path):
+    """Каждая операция из перечня закрыта проверкой токена.
+
+    Перечень областей - это только «что кому можно»; если эндпоинт при этом
+    добавлен мимо защищённого роутера, спрашивать про область не у кого.
+    """
+    url = path.format(chat_id=chat_id, media_id=1)
+
+    assert client.request(method, url, json={}).status_code == 401
+
+
+@pytest.fixture
+def endpoint_added_past_the_table(migrated):
+    """Пишущий эндпоинт, добавленный в защищённый роутер мимо перечня областей.
+
+    Ровно та ошибка, ради которой умолчание сделано «нужен write»: человек
+    добавил отправку, про области не вспомнил. Заводим его в живом приложении,
+    а не выдумываем ответ функции: интересно поведение приложения целиком.
+    """
+    path = "/broadcasts"
+
+    async def broadcast() -> dict:
+        return {"sent": True}
+
+    app.add_api_route(path, broadcast, methods=["POST"], dependencies=[Depends(require_token)])
+    try:
+        yield path
+    finally:
+        app.router.routes = [
+            route for route in app.router.routes if getattr(route, "path", None) != path
+        ]
+        # Схема кешируется на приложении: с временным маршрутом внутри она
+        # утекла бы в следующие тесты.
+        app.openapi_schema = None
+
+
+def test_endpoint_added_past_the_table_is_closed_for_a_read_key(
+    client, endpoint_added_past_the_table
+):
+    """Забытый эндпоинт закрыт для read-ключа сам, до всякого ревью."""
+    value, _ = asyncio.run(auth.issue_key("отчёты", scope=auth.SCOPE_READ))
+
+    response = client.post(endpoint_added_past_the_table, headers={"X-Spool-Token": value})
+
+    assert response.status_code == 403
+
+
+def test_endpoint_added_past_the_table_is_caught_by_the_check(endpoint_added_past_the_table):
+    """И тот же забытый эндпоинт роняет сверку перечня - иначе про него никто
+    бы не узнал."""
+    assert declared_operations() - OPEN_OPERATIONS - set(auth.REST_SCOPES) == {
+        ("POST", endpoint_added_past_the_table)
+    }
+
+
+def test_unknown_route_requires_write():
+    """Умолчание перечня - write. Обратное открывало бы забытый эндпоинт всем."""
+    assert auth.required_scope_for_route("POST", "/чего-то-нового") == auth.SCOPE_WRITE
 
 
 def test_send_returns_400_on_too_long_text(client, chat_id):
@@ -457,17 +575,17 @@ async def test_non_ascii_secret_in_settings_does_not_break_authorization(migrate
 
     Этот сценарий страшнее заголовка: там падал один запрос постороннего, а
     здесь - каждая проверка, включая проверку верного токена, то есть сервис
-    переставал пускать кого бы то ни было. Проверяем сам token_is_valid, а не
+    переставал пускать кого бы то ни было. Проверяем сам resolve_scope, а не
     эндпоинт: до эндпоинта такой токен не доедет - HTTP-заголовки не переносят
     кириллицу, и это отдельная проблема настройки (см. задачу про проверку
     токена на старте), но падать сравнение не имеет права.
     """
-    from spool.auth import token_is_valid
+    from spool.auth import SCOPE_WRITE, resolve_scope
 
     monkeypatch.setattr(settings, "api_token", "секрет-9f2c")
 
-    assert await token_is_valid("секрет-9f2c") is True
-    assert await token_is_valid("другой") is False
+    assert await resolve_scope("секрет-9f2c") == SCOPE_WRITE
+    assert await resolve_scope("другой") is None
 
 
 def test_cli_api_refuses_unsafe_exposure_without_traceback(monkeypatch):

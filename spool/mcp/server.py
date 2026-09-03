@@ -15,14 +15,22 @@ import logging
 import uuid
 from datetime import datetime
 
+from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
+from mcp.shared.exceptions import MCPError
+from mcp_types import INVALID_REQUEST
 
 from spool import __version__, repository
 from spool.auth import (
+    DEFAULT_SCOPE,
+    SCOPE_READ,
+    SCOPE_WRITE,
     TOKEN_HEADER,
     check_network_exposure,
     check_token_is_transferable,
-    token_is_valid,
+    required_scope_for_tool,
+    resolve_scope,
+    scope_allows,
     warn_if_keys_are_ignored,
 )
 from spool.config import settings
@@ -37,6 +45,17 @@ server = MCPServer("spool", version=__version__)
 
 #: Имя потребителя по умолчанию - под ним ведётся отдельный курсор чтения.
 DEFAULT_CONSUMER = "claude"
+
+#: Под каким ключом область запроса кладётся в ASGI-scope. Точка в имени - по
+#: соглашению ASGI о чужих ключах: свои имена там принято отделять пространством.
+SCOPE_KEY = "spool.scope"
+
+
+# Проверка области - на сервере, а не на HTTP-приложении: она нужна и stdio
+# (там просто всегда проходит), и любому будущему транспорту. Регистрация здесь,
+# а не в build_http_app, чтобы сетевой вход нельзя было собрать без неё.
+# Сам класс объявлен ниже, рядом с проверкой токена; регистрация - в конце
+# модуля, когда объявлены и он, и инструменты.
 
 
 @server.tool()
@@ -148,12 +167,88 @@ async def mark_read(
     return {"chat_id": chat_id, "last_seen_message_id": last_seen}
 
 
+class ScopeMiddleware:
+    """Не даёт ключу с областью read вызывать пишущие инструменты.
+
+    Middleware самого MCP, а не ASGI: имя инструмента лежит в теле JSON-RPC, и
+    на уровне ASGI его пришлось бы выковыривать из ещё не прочитанного потока -
+    с разбором пакетных запросов и подменой receive. Здесь же оно приходит
+    готовым в ctx.params, до валидации и вызова обработчика.
+
+    Проверка одна на все инструменты, и перечень пишущих лежит не здесь, а в
+    spool.auth рядом с определением области - тот же перечень, что у REST.
+    Инструмента, которого в перечне нет, это касается тоже: ему требуется
+    write, так что новый пишущий инструмент закрыт для read-ключей с момента
+    появления, а не с момента, когда про него вспомнят.
+
+    Отказ - ошибка JSON-RPC, а не HTTP-код: на этом уровне ответ уже принят
+    транспортом, да и отказать надо одному вызову, а не всему запросу, в
+    котором их может быть несколько. Кода «нет прав» в JSON-RPC не существует,
+    поэтому берём INVALID_REQUEST: запрос корректен по форме, но неприемлем -
+    ближайшее по смыслу. Разница с 401 та же, что у REST: секрет верный, менять
+    надо не его, а область ключа, - и об этом прямо сказано в тексте.
+    """
+
+    async def __call__(self, ctx: ServerRequestContext, call_next: CallNext) -> HandlerResult:
+        # Пишут в MCP только инструменты: ресурсов и промптов сервер не
+        # объявляет вовсе (это проверяет тест), а остальные методы протокола -
+        # рукопожатие, список инструментов, ping - чтение и служебка. Гасить их
+        # по незнанию нельзя: read-ключ обязан продолжать работать целиком,
+        # включая методы, которые SDK добавит в следующей версии.
+        if ctx.method == "tools/call":
+            name = (ctx.params or {}).get("name")
+            required = required_scope_for_tool(name if isinstance(name, str) else None)
+            granted = _granted_scope(ctx.request)
+            if not scope_allows(granted, required):
+                log.warning("MCP: отказ, области %s не хватает для %s", granted, name)
+                raise MCPError(
+                    INVALID_REQUEST,
+                    f"Инструмент {name} требует ключа с областью {SCOPE_WRITE}, а ключ "
+                    f"выпущен с областью {SCOPE_READ} - это доступ только на чтение.",
+                )
+        return await call_next(ctx)
+
+
+def _granted_scope(request) -> str:
+    """Область запроса, положенную в ASGI-scope проверкой токена.
+
+    request - HTTP-запрос, которым приехало сообщение, или None у stdio. У
+    stdio авторизации нет вовсе (доступ определяется тем, кто запустил
+    процесс), поэтому там область полная - иначе локальный Claude Code
+    перестал бы отправлять сообщения.
+
+    Область берётся из ASGI-scope того самого запроса, а не из переменной
+    контекста: сессия streamable-http живёт дольше одного запроса, и задача,
+    которая её обслуживает, унаследовала бы контекст того запроса, который
+    сессию открыл. То есть область первого запроса применялась бы ко всем
+    последующим - вплоть до чужих, если сессию переиспользуют.
+
+    Отсутствие ключа в scope значит, что запрос пришёл мимо TokenAuthMiddleware.
+    Так быть не должно, но исход выбран в сторону меньших прав: read.
+    """
+    if request is None:
+        return DEFAULT_SCOPE
+    granted = request.scope.get(SCOPE_KEY)
+    if granted is None:
+        log.warning(
+            "MCP: у запроса нет области доступа - он пришёл мимо проверки токена. "
+            "Считаем область %s.", SCOPE_READ,
+        )
+        return SCOPE_READ
+    return granted
+
+
 class TokenAuthMiddleware:
-    """Проверяет X-Spool-Token у каждого HTTP-запроса к MCP.
+    """Проверяет X-Spool-Token у каждого HTTP-запроса к MCP и запоминает его область.
 
     Написан как ASGI-middleware, а не через BaseHTTPMiddleware из Starlette:
     streamable-http отвечает потоком (SSE), а BaseHTTPMiddleware буферизует
     ответ и такой поток ломает.
+
+    Область запроса кладётся в ASGI-scope, откуда её читает ScopeMiddleware:
+    так проверка секрета остаётся одна на запрос (второй поход в базу на
+    каждый вызов инструмента был бы платой ни за что), а область при этом
+    привязана к запросу, а не к сессии.
     """
 
     def __init__(self, app):
@@ -182,11 +277,13 @@ class TokenAuthMiddleware:
         client = scope.get("client")
         remote_addr = client[0] if client else None
 
-        if not await token_is_valid(provided, remote_addr):
+        granted = await resolve_scope(provided, remote_addr)
+        if granted is None:
             log.warning("MCP: отказ, неверный или отсутствующий %s", TOKEN_HEADER)
             await _send_unauthorized(send)
             return
 
+        scope[SCOPE_KEY] = granted
         await self.app(scope, receive, send)
 
 
@@ -254,6 +351,9 @@ def run_http(host: str | None = None, port: int | None = None, path: str | None 
         proxy_headers=bool(trusted),
         forwarded_allow_ips=trusted or None,
     )
+
+
+server.middleware.append(ScopeMiddleware())
 
 
 def main() -> None:

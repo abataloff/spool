@@ -3,6 +3,9 @@
 Проверка идёт против настоящего сервера на локальном порту и настоящего
 клиента MCP, а не против внутренностей: сетевой вход интересен ровно тем, как
 он ведёт себя с чужим HTTP-запросом.
+
+Здесь же сверяется перечень инструментов с перечнем областей: без этой сверки
+защита разъедется на первом же новом инструменте.
 """
 
 import asyncio
@@ -14,9 +17,10 @@ import uvicorn
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
+from spool import auth
 from spool.auth import check_network_exposure, check_token_is_transferable
 from spool.config import settings
-from spool.mcp.server import build_http_app, run_http
+from spool.mcp.server import build_http_app, run_http, server
 from spool.migrate import migrate
 
 # Токен только из ASCII: HTTP-заголовки не переносят кириллицу, и клиент
@@ -102,6 +106,79 @@ async def test_server_reports_its_version(mcp_url):
 
     assert result.server_info.version == __version__
     assert result.server_info.version, "версия пустая - в serverInfo её не передали"
+
+
+# --- Перечень инструментов и областей ---------------------------------------
+#
+# То же, что сверка маршрутов у REST (tests/test_api.py): перечень пишущих
+# операций один на весь сервис, и разъехаться с тем, что сервер на самом деле
+# умеет, он не должен.
+
+
+async def test_every_tool_declares_its_scope():
+    """Каждый инструмент назван в перечне областей - и наоборот.
+
+    Инструмент, которого в перечне нет, требует области write: новый пишущий
+    закрыт для read-ключей сразу, зато новый читающий так же молча перестаёт
+    работать по read-ключу. Оба случая замечают не сразу, поэтому равенство.
+    """
+    tools = {tool.name for tool in await server.list_tools()}
+
+    assert tools == set(auth.MCP_SCOPES), (
+        "инструменты MCP и перечень областей в spool.auth разошлись - "
+        "допишите инструмент в MCP_SCOPES"
+    )
+
+
+async def test_server_offers_nothing_but_tools():
+    """Кроме инструментов сервер ничего не объявляет.
+
+    На этом держится проверка области: она смотрит только на tools/call, а
+    остальные методы протокола пропускает как чтение и служебку. Появятся
+    ресурсы или промпты - проверку придётся расширять, и узнать об этом надо
+    здесь, а не по факту записи, прошедшей мимо области.
+    """
+    assert await server.list_resources() == []
+    assert await server.list_resource_templates() == []
+    assert await server.list_prompts() == []
+
+
+def test_unknown_tool_requires_write():
+    """Умолчание перечня - write. Обратное открывало бы забытый инструмент всем."""
+    assert auth.required_scope_for_tool("новый_инструмент") == auth.SCOPE_WRITE
+
+
+@pytest.fixture
+def tool_added_past_the_table():
+    """Пишущий инструмент, заведённый мимо перечня областей."""
+
+    @server.tool(name="broadcast")
+    async def broadcast(text: str) -> dict:
+        """Инструмент, про область которого забыли."""
+        return {"sent": True}
+
+    try:
+        yield "broadcast"
+    finally:
+        server.remove_tool("broadcast")
+
+
+async def test_tool_added_past_the_table_is_closed_for_a_read_key(
+    mcp_url, tool_added_past_the_table
+):
+    """Забытый инструмент закрыт для read-ключа сам, до всякого ревью."""
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+    from mcp.shared.exceptions import MCPError
+
+    value, _ = await auth.issue_key("отчёты", scope=auth.SCOPE_READ)
+
+    async with create_mcp_http_client(headers={"X-Spool-Token": value}) as http_client:
+        async with streamable_http_client(mcp_url, http_client=http_client) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                with pytest.raises(MCPError):
+                    await session.call_tool(tool_added_past_the_table, {"text": "привет"})
 
 
 async def test_open_access_without_token_configured(database_file, monkeypatch):

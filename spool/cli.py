@@ -386,11 +386,19 @@ def keys_add(
     expires_days: int = typer.Option(
         None, "--expires-days", help="Срок действия в днях. Без него ключ бессрочный."
     ),
+    scope: str = typer.Option(
+        None,
+        "--scope",
+        help=(
+            "Область действия: read - только чтение архива, write - ещё и отправка "
+            "сообщений. По умолчанию write."
+        ),
+    ),
 ) -> None:
     """Выпустить ключ. Значение печатается один раз - в базе только хеш."""
     from datetime import UTC, datetime, timedelta
 
-    from spool.auth import TOKEN_HEADER, issue_key
+    from spool.auth import DEFAULT_SCOPE, SCOPES, TOKEN_HEADER, issue_key
     from spool.db import connect
 
     if not name.strip():
@@ -401,6 +409,21 @@ def keys_add(
             f"Имя ключа длиннее {MAX_KEY_NAME_LENGTH} символов: это подпись "
             "«чей это ключ», а не описание интеграции.",
             err=True,
+        )
+        raise typer.Exit(code=1)
+    # Умолчание берём из auth, а не пишем строкой в объявлении опции: правило
+    # «ключ по умолчанию умеет всё, как SPOOL_API_TOKEN» одно на весь сервис.
+    # Сравниваем именно с None: пустая строка - это заданная опция с мусорным
+    # значением (`--scope "$SCOPE"` с незаданной переменной), и раздать по ней
+    # полный доступ молча значило бы ошибиться в сторону разрешения.
+    if scope is None:
+        scope = DEFAULT_SCOPE
+    if scope not in SCOPES:
+        # Опечатку ловим здесь, хотя её не пропустит и CHECK в схеме: оттуда
+        # она вернулась бы трейсбеком IntegrityError, из которого не видно,
+        # что вообще можно писать в --scope.
+        typer.echo(
+            f"Неизвестная область {scope!r}: допустимы {' и '.join(SCOPES)}.", err=True
         )
         raise typer.Exit(code=1)
     if expires_days is not None and expires_days < 1:
@@ -425,8 +448,11 @@ def keys_add(
     async def _run() -> None:
         async with connect() as conn:
             await _check_schema(conn)
-        value, row = await issue_key(name.strip(), expires_at)
-        typer.echo(f"Ключ #{row['id']} «{row['name']}» выпущен, {_key_state(row)}.")
+        value, row = await issue_key(name.strip(), expires_at, scope)
+        typer.echo(
+            f"Ключ #{row['id']} «{row['name']}» выпущен, область {row['scope']}, "
+            f"{_key_state(row)}."
+        )
         typer.echo("")
         typer.echo(f"    {value}")
         typer.echo("")
@@ -436,6 +462,13 @@ def keys_add(
             "и выпускают заново."
         )
         typer.echo(f"Передавать в заголовке {TOKEN_HEADER}.")
+        # Про ограничение говорим прямо при выпуске: иначе отказ на отправке
+        # разбирают как поломку сервиса, а не как выданную область.
+        if row["scope"] != DEFAULT_SCOPE:
+            typer.echo(
+                "Область read - только чтение: отправка сообщений и действия с "
+                "очередями таким ключом отклоняются."
+            )
 
     asyncio.run(_run())
 
