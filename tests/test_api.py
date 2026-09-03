@@ -945,3 +945,46 @@ def test_cli_api_refuses_unsafe_exposure_without_traceback(monkeypatch):
     assert result.exit_code == 1
     assert "SPOOL_API_TOKEN" in result.output
     assert "Traceback" not in result.output
+
+
+async def test_health_turns_red_when_the_database_is_older_than_the_code(
+    migrated, monkeypatch
+):
+    """База отстала от образа - это 503, а не «жив, но с пометкой».
+
+    Стартовать на такой базе сервис отказывается, значит и признавать себя
+    здоровым, доехав до неё на ходу (подменили файл, восстановили бэкап), он не
+    должен: код ждёт таблиц, которых нет, и запросы к ним будут падать.
+    Зелёный healthcheck прятал бы это до первого обращения к новой таблице.
+    """
+    async def pretend_behind(conn):
+        return "behind"
+
+    monkeypatch.setattr("spool.api.app.schema_state", pretend_behind)
+
+    with TestClient(app) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 503
+    assert response.json()["schema"] == "behind"
+    assert response.json()["status"] == "error"
+
+
+async def test_health_stays_green_when_the_database_is_newer(migrated, monkeypatch):
+    """База новее образа - 200 с пометкой.
+
+    Откат образа уже аварийная мера, и красный healthcheck принялся бы
+    перезапускать единственный поднявшийся контейнер - тревогу здесь поднимает
+    мониторинг по полю, а не рестарт-политика Docker.
+    """
+    async def pretend_ahead(conn):
+        return "ahead"
+
+    monkeypatch.setattr("spool.api.app.schema_state", pretend_ahead)
+
+    with TestClient(app) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["schema"] == "ahead"
+    assert response.json()["status"] == "ok"
