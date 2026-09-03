@@ -14,6 +14,7 @@
 
 import asyncio
 from pathlib import Path
+from unittest.mock import ANY
 
 import pytest
 from fastapi import Depends, HTTPException
@@ -136,6 +137,66 @@ def test_health_needs_no_token(client):
 
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+
+
+#: Имя подделки из будущего. Нарочито приметное: по нему же проверяется, что
+#: /health не выкладывает наружу содержимое schema_migrations.
+FUTURE_MIGRATION = "099_из_будущего.sql"
+
+
+def add_future_migration() -> None:
+    """Отмечает в базе миграцию, которой нет в пакете, - откат образа на версию
+    младше базы выглядит для сервиса ровно так."""
+
+    async def go() -> None:
+        async with connect() as conn:
+            await conn.execute(
+                "INSERT INTO schema_migrations (name) VALUES (?)", (FUTURE_MIGRATION,)
+            )
+
+    asyncio.run(go())
+
+
+def test_health_reports_a_schema_that_matches_the_package(client):
+    """На полной базе /health говорит про схему `ok`.
+
+    Половина пары к тесту ниже: без неё поле могло бы всегда отдавать `ahead` и
+    тревога звучала бы постоянно, то есть не значила бы ничего.
+    """
+    assert client.get("/health").json()["schema"] == "ok"
+
+
+def test_health_reports_a_database_newer_than_the_package(client):
+    """Откат образа на версию младше базы виден в /health, а не только в логе.
+
+    Предупреждение про такую схему печатается один раз при старте, а
+    healthcheck в compose дёргает именно /health - и мониторинг оставался
+    зелёным сколь угодно долго при заведомо несогласованной схеме. Поле
+    проверяется на живом приложении, а не у schema_state: дыра была ровно в
+    том, что эндпоинт про схему не спрашивал.
+    """
+    add_future_migration()
+
+    response = client.get("/health")
+
+    assert response.status_code == 200, "сервис на такой схеме обязан продолжать работать"
+    assert response.json() == {"status": "ok", "version": ANY, "schema": "ahead"}
+
+
+def test_health_does_not_disclose_what_is_in_the_database(client):
+    """Расхождение названо словом, без имён миграций и счётчиков.
+
+    Эндпоинт открыт без токена: по именам файлов и числам видно и содержимое
+    базы, и точную версию образа - для тревоги мониторингу этого не нужно.
+    """
+    add_future_migration()
+
+    response = client.get("/health")
+
+    assert FUTURE_MIGRATION not in response.text, f"наружу уехали подробности: {response.text}"
+    assert set(response.json()) == {"status", "version", "schema"}, (
+        f"в открытом ответе появилось лишнее поле: {response.text}"
+    )
 
 
 @pytest.mark.parametrize(("method", "path", "body"), PROTECTED, ids=lambda v: str(v))

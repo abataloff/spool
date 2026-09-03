@@ -849,3 +849,32 @@ async def test_backfill_does_not_touch_a_queue_that_is_already_full(conn):
     assert await backfill.backfill(conn) == (0, 0)
 
     assert await media_rows(conn) == before
+
+
+# --- Старт воркера --------------------------------------------------------
+
+
+async def test_worker_refuses_to_start_on_partially_migrated_database(
+    partially_migrated, monkeypatch
+):
+    """Воркер выкачки не крутится на недокаченной базе, даже если запущен мимо CLI.
+
+    Та же дыра, что и у outbox: своя проверка схемы внутри run() страхует
+    запуск не командой `spool media`, а напрямую, - и замена ensure_schema на
+    `pass` не роняла ни одного теста. media_files заводит миграция 003, так что
+    на базе 001-003 воркер поднялся бы как ни в чём не бывало и отвалился бы
+    позже - на записи из непринятой миграции, в вечном цикле перезапусков.
+
+    wait_for, а не голый await: без проверки run() не падает, а уходит в
+    бесконечный цикл, и тест обязан покраснеть, а не повиснуть.
+    """
+    source = DownloadingSource(label="bot")
+    monkeypatch.setattr(worker, "build_sources", lambda: [source])
+    monkeypatch.setattr(settings, "media_poll_interval", 0.01)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        await asyncio.wait_for(worker.run(), timeout=5.0)
+
+    assert "004_admin.sql" in str(excinfo.value), f"не названо, чего не хватает: {excinfo.value}"
+    assert "spool migrate" in str(excinfo.value), "не сказано, что выполнить"
+    assert source.closed, "источник не закрыт: соединение с Telegram осталось висеть"
