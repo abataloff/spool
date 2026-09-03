@@ -941,6 +941,25 @@ async def revoke_integration_key(
 MAX_USER_AGENT_SHOWN = 200
 
 
+def _printable(value: str) -> str:
+    """Заменяет непечатаемое в чужой строке на видимый знак замены U+FFFD.
+
+    Значение HTTP-заголовка - это байты, и кодировки в нём не объявлено: h11
+    разбирает его как latin-1, поэтому браузер, приславший UTF-8, кладёт в базу
+    мозаику вида "Ð¯Ð½Ð´ÐµÐºÑ". Угадывать кодировку обратно панель не берётся:
+    на честном latin-1 user-agent такая догадка испортила бы настоящее
+    значение, а настоящие браузеры шлют в этом заголовке только ASCII - мозаика
+    тут признак не браузера, и показать её как есть честнее, чем гадать.
+
+    Чинить надо не мозаику, а невидимое. Байты 0x80-0x9F (управляющие C1)
+    доезжают до базы как есть, но на странице не рисуются ничем: строка
+    выглядит короче и не такой, какая она на самом деле, и разглядеть подделку
+    в справочной колонке нельзя. Замена ничего не угадывает - она показывает,
+    что в этом месте значения не текст.
+    """
+    return "".join(ch if ch.isprintable() else "\ufffd" for ch in value)
+
+
 def _session_view(row: dict[str, Any], current_token_hash: str) -> dict[str, Any]:
     """Строка списка сессий в том виде, в каком её видит страница.
 
@@ -951,7 +970,7 @@ def _session_view(row: dict[str, Any], current_token_hash: str) -> dict[str, Any
     Явный список делает их отсутствие свойством кода, а не обещанием шаблона.
     """
     user_agent = (row["user_agent"] or "").strip()
-    shown_agent = user_agent[:MAX_USER_AGENT_SHOWN]
+    shown_agent = _printable(user_agent[:MAX_USER_AGENT_SHOWN])
     if len(user_agent) > MAX_USER_AGENT_SHOWN:
         shown_agent += "..."
     return {

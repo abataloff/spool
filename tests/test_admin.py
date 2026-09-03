@@ -26,6 +26,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from spool import __version__, auth, repository
+from spool import db as db_module
 from spool.admin import routes as admin_routes
 from spool.admin import session as admin_session
 from spool.admin import throttle
@@ -35,7 +36,13 @@ from spool.admin.routes import (
     MAX_USER_AGENT_SHOWN,
     STATIC_FILES,
 )
-from spool.admin.session import COOKIE_NAME, hash_token, password_fingerprint, public_id
+from spool.admin.session import (
+    COOKIE_NAME,
+    PUBLIC_ID_LENGTH,
+    hash_token,
+    password_fingerprint,
+    public_id,
+)
 from spool.api.app import app
 from spool.config import settings
 from spool.db import connect, from_db_time, transaction
@@ -2344,8 +2351,16 @@ def test_the_list_shows_no_secrets_of_the_sessions(logged_in):
 
     page = client.get("/admin/sessions").text
 
+    mine = hash_token(client.cookies[COOKIE_NAME])
+
     assert foreign not in page, "показан хеш cookie чужой сессии"
-    assert hash_token(client.cookies[COOKIE_NAME]) not in page, "показан хеш своей cookie"
+    assert mine not in page, "показан хеш своей cookie"
+    # Не только строка целиком: имя сессии, выкроенное из token_hash
+    # (public_id = token_hash[:PUBLIC_ID_LENGTH]), вынесло бы на страницу и в
+    # адреса половину хеша из базы, а проверка вхождения всех 64 символов этого
+    # не заметила бы - правило-то про содержимое таблицы, а не про длину.
+    assert foreign[:PUBLIC_ID_LENGTH] not in page, "имя сессии выкроено из хеша cookie"
+    assert mine[:PUBLIC_ID_LENGTH] not in page, "имя своей сессии выкроено из хеша cookie"
     assert "csrf-чужая вкладка" not in page, "показан CSRF-токен чужой сессии"
     assert public_id(foreign) in page, "закрыть чужую сессию нечем"
 
@@ -2381,7 +2396,26 @@ def test_a_user_agent_longer_than_the_limit_is_cut_before_the_page(logged_in):
     assert "Ы" * (MAX_USER_AGENT_SHOWN + 1) not in page, "user-agent показан целиком"
 
 
-def test_dead_sessions_are_not_offered_for_closing(logged_in, monkeypatch):
+def test_invisible_characters_in_a_user_agent_are_shown_as_replacements(logged_in):
+    """Непечатаемое из чужого заголовка видно на странице, а не пропадает молча.
+
+    Значение заголовка приезжает байтами и разбирается как latin-1, поэтому в
+    ячейке могут оказаться управляющие C1 (0x80-0x9F): на экране они не рисуются
+    ничем, и строка выглядит короче и не такой, какая она в базе, - разглядеть
+    подделку в справочной колонке нельзя. А вот мозаика от UTF-8 остаётся как
+    есть: угадывать кодировку панель не берётся, см. routes._printable.
+    """
+    client, _ = logged_in
+    add_session(user_agent="Mozilla\x85\x9f/5.0 Ð¯Ð½Ð´ÐµÐºÑ")
+
+    page = client.get("/admin/sessions").text
+
+    assert "Mozilla\ufffd\ufffd/5.0" in page, "непечатаемое не заменено видимым знаком"
+    assert "\x85" not in page and "\x9f" not in page, "управляющий символ уехал на страницу"
+    assert "Ð¯Ð½Ð´ÐµÐºÑ" in page, "печатаемую мозаику панель зачем-то переделала"
+
+
+def test_dead_sessions_are_not_offered_for_closing(logged_in):
     """В списке только то, что действительно пускает в панель.
 
     Протухшая сессия и сессия от прежнего пароля уже никого не пускают, а
@@ -2439,44 +2473,123 @@ def test_the_mark_comes_back_when_the_interval_is_over(client, count_seen_writes
     assert db_scalar("SELECT last_seen_at FROM admin_sessions") != "2020-01-01 00:00:00"
 
 
-def test_stale_marks_leave_the_dictionary(client, monkeypatch):
-    """Словарь отметок не растёт на каждый вход бесконечно.
+def test_stale_marks_leave_the_dictionary_and_fresh_ones_stay(client, monkeypatch):
+    """Словарь отметок выметает отстоявшееся - и только его.
 
     Он живёт в памяти процесса до перезапуска, а ключ у него свой на каждую
     сессию: без уборки это медленная, но настоящая утечка - по строке на
-    каждый вход за всё время работы сервиса.
+    каждый вход за всё время работы сервиса. Проверяются обе половины сразу,
+    потому что интервал 0 их не различает: при нём отстоявшейся оказывается и
+    только что поставленная отметка, и «выметаем всё подряд» выглядит так же
+    зелено, как настоящая уборка по возрасту.
     """
     login(client)
     client.get("/admin/")
-    admin_session._seen_marked_at["отметка давно закрытой сессии"] = time.monotonic()
+    monkeypatch.setattr(admin_session, "SEEN_MARK_INTERVAL", 5.0)
+    now = time.monotonic()
+    admin_session._seen_marked_at["отметка давно закрытой сессии"] = now - 100
+    admin_session._seen_marked_at["отметка соседней вкладки"] = now
+    # Свою отметку состариваем тоже: уборка идёт по дороге к записи, а свежая
+    # отметка развернула бы обращение раньше, чем словарь вообще осмотрят.
+    admin_session._seen_marked_at[hash_token(client.cookies[COOKIE_NAME])] = now - 100
 
-    monkeypatch.setattr(admin_session, "SEEN_MARK_INTERVAL", 0)
     client.get("/admin/")
 
     assert "отметка давно закрытой сессии" not in admin_session._seen_marked_at, (
         "отстоявшаяся отметка осталась в словаре"
     )
+    assert "отметка соседней вкладки" in admin_session._seen_marked_at, (
+        "выметено не отстоявшееся, а всё подряд"
+    )
 
 
-def test_a_busy_database_does_not_break_the_page(logged_in, monkeypatch, caplog):
-    """Не удалось отметить обращение - страница всё равно открывается.
+def test_closing_a_session_forgets_its_mark(logged_in):
+    """Закрытая сессия не оставляет за собой отметку в памяти.
 
-    Решение о доступе к этому моменту принято, а отметка справочная: ронять ею
-    панель нельзя. Запись идёт под глобальной блокировкой, и занятая база тут
-    - обычное дело, а не поломка.
+    Строки в базе уже нет, а словарь живёт до перезапуска процесса: без этой
+    уборки закрытие копило бы в нём мусор до ближайшего прохода по возрасту, а
+    до него - целый интервал.
+    """
+    client, csrf = logged_in
+    foreign = add_session()
+    admin_session._seen_marked_at[foreign] = time.monotonic()
+
+    assert close_session_through_the_panel(client, csrf, foreign).status_code == 200
+
+    assert foreign not in admin_session._seen_marked_at, (
+        "отметка закрытой сессии осталась в словаре"
+    )
+
+
+def test_a_busy_database_does_not_break_or_hold_up_the_page(
+    logged_in, database_file, monkeypatch, caplog
+):
+    """Занятая база не роняет панель и не заставляет её ждать освобождения.
+
+    Базу держит настоящее соседнее соединение с BEGIN IMMEDIATE - ровно так её
+    держат коллектор и воркеры, - а не подменённая функция репозитория. Разница
+    существенная: при живой блокировке исключение прилетает из самого
+    BEGIN IMMEDIATE, то есть до тела транзакции, и подменой функции эта ветка
+    не проверяется вовсе.
+
+    Проверяется здесь и цена решения: отметка справочная, ждать ради неё
+    блокировку не положено, поэтому на время записи busy_timeout снимается в
+    ноль. Без этой строки страница открывалась бы через общий таймаут - на
+    измерении соседним процессом 6.07 с против 0.008 с, а при писателе подольше
+    отдавала бы ещё и 500.
+    """
+    client, _ = logged_in
+    admin_session._seen_marked_at.clear()
+
+    # Общий таймаут - заведомо больше порога ниже, но меньше боевых десяти
+    # секунд: тест обязан отличать «не ждали вовсе» от «дождались», и делать
+    # это быстро, когда снятый таймаут вернут обратно.
+    monkeypatch.setattr(
+        db_module,
+        "PRAGMAS",
+        tuple(
+            "PRAGMA busy_timeout = 5000" if "busy_timeout" in pragma else pragma
+            for pragma in db_module.PRAGMAS
+        ),
+    )
+    holder = sqlite3.connect(database_file)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        with caplog.at_level(logging.WARNING, logger="spool.admin.session"):
+            started = time.monotonic()
+            response = client.get("/admin/")
+            elapsed = time.monotonic() - started
+    finally:
+        holder.rollback()
+        holder.close()
+
+    assert response.status_code == 200, "занятая база закрыла панель"
+    assert elapsed < 2, f"страница ждала освобождения базы: {elapsed:.1f} с"
+    assert "Не удалось отметить обращение" in caplog.text, "про потерянную отметку промолчали"
+    assert db_scalar("SELECT last_seen_at FROM admin_sessions") is None, (
+        "отметка всё-таки записалась - база была свободна, и тест ничего не проверил"
+    )
+
+
+def test_a_failed_mark_does_not_break_the_page(logged_in, monkeypatch, caplog):
+    """Любая ошибка записи отметки - не повод отдать 500 вместо страницы.
+
+    Отдельно от занятой базы: там живая блокировка и снятый таймаут, здесь -
+    что решение о доступе уже принято и от исхода справочной записи страница не
+    зависит вовсе, какой бы ошибкой та ни кончилась.
     """
     client, _ = logged_in
 
-    async def busy(conn, token_hash):
-        raise sqlite3.OperationalError("database is locked")
+    async def failing(conn, token_hash):
+        raise sqlite3.OperationalError("attempt to write a readonly database")
 
-    monkeypatch.setattr(repository, "mark_admin_session_seen", busy)
+    monkeypatch.setattr(repository, "mark_admin_session_seen", failing)
     admin_session._seen_marked_at.clear()
 
     with caplog.at_level(logging.WARNING):
         response = client.get("/admin/")
 
-    assert response.status_code == 200, "занятая база закрыла панель"
+    assert response.status_code == 200, "неудачная отметка закрыла панель"
     assert "Не удалось отметить обращение" in caplog.text, "про потерянную отметку промолчали"
 
 
