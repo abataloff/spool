@@ -29,18 +29,58 @@ def main(
     ),
 ) -> None:
     """spool - архив Telegram-переписки с доступом через MCP и REST."""
+    # Журнал настраивается здесь, один раз на любую команду. Раньше это делали
+    # шесть команд из одиннадцати, каждая у себя, и у остальных - `chats`,
+    # `tail`, все `keys *` - корень оставался пустым: их записи уходили в
+    # аварийный logging.lastResort, то есть WARNING и выше, без формата и мимо
+    # SPOOL_LOG_LEVEL. Общая точка входа - единственное место, где такое
+    # расхождение не заводится снова при добавлении команды.
+    #
+    # Именно в callback, а не в теле команд: сюда управление приходит до
+    # импорта серверных модулей. `spool mcp` тянет MCP SDK, а тот в
+    # конструкторе сервера зовёт свой basicConfig с RichHandler; basicConfig
+    # при уже занятом корне молча не делает ничего, так что настроить журнал
+    # должны успеть мы, а не библиотека.
+    #
+    # `--version` сюда не доходит: его eager-callback печатает версию и выходит
+    # раньше, и настраивать журнал ради одной строки версии незачем.
+    _setup_logging()
+
+
+#: Чужие логгеры, которым нельзя отдавать журнал целиком, и порог громкости.
+#: Порог - не вкусовщина, а граница секрета:
+#:
+#: - `aiosqlite` на DEBUG печатает каждый запрос вместе со значениями
+#:   параметров, а через параметры проходят `token_hash` и `password_hash`
+#:   сессий панели и `key_hash` ключей интеграций. В журнале происшествий,
+#:   который потом кому-нибудь показывают, этому не место;
+#: - `httpx` уже на INFO печатает адрес запроса целиком, а у Bot API токен
+#:   лежит прямо в пути (`/bot<токен>/getUpdates`), - то есть на уровне по
+#:   умолчанию коллектор выкладывал в лог собственный токен бота.
+#:
+#: Гасится ровно чужое: свой код на DEBUG остаётся на DEBUG, отладка не
+#: страдает. Хочется увидеть SQL - остаётся `sqlite3` со стороны базы или
+#: временная правка, но это осознанное действие, а не побочный эффект
+#: SPOOL_LOG_LEVEL.
+SECRET_LEAKING_LOGGERS = {"aiosqlite": logging.INFO, "httpx": logging.WARNING}
 
 
 def _setup_logging() -> None:
     """Один обработчик на корне: уровень из SPOOL_LOG_LEVEL, вывод в stderr.
 
-    force=True - не перестраховка. `spool.mcp.server` при импорте создаёт
-    MCPServer, а тот в конструкторе зовёт свой configure_logging и вешает на
-    корень RichHandler. basicConfig без force при уже занятом корне молча не
-    делает ничего: остаются чужой формат и чужой уровень, то есть INFO
-    независимо от SPOOL_LOG_LEVEL. Чужой обработчик мы снимаем сознательно -
-    настройка журнала принадлежит команде, а не библиотеке, которую она
-    случайно импортировала.
+    force=True - не перестраховка, а правило «настройка журнала принадлежит
+    программе, а не библиотеке, которую она импортировала». basicConfig при уже
+    занятом корне молча не делает ничего, и SPOOL_LOG_LEVEL тогда не значит
+    ничего тоже: так и было с `spool mcp`, где MCPServer в конструкторе зовёт
+    свой configure_logging и вешает на корень RichHandler. Сейчас настройка
+    происходит в callback, до этого импорта, и force снимает уже не его, а
+    любого следующего желающего.
+
+    Цена force - он не только снимает чужие обработчики, но и закрывает их.
+    В бою это ничего не значит (закрывать нечего, stderr живёт столько же,
+    сколько процесс), а вот под pytest закрытым оказывается его собственный
+    перехват вывода; поэтому набор тестов возвращает состояние logging вокруг
+    каждого теста - см. фикстуру logging_restored в tests/conftest.py.
 
     stream=sys.stderr задан явно, хотя это и умолчание basicConfig: у
     `spool mcp` в режиме stdio канал протокола - это stdout, и одна посторонняя
@@ -53,6 +93,13 @@ def _setup_logging() -> None:
         stream=sys.stderr,
         force=True,
     )
+    # Порог, а не жёсткий уровень: max с уровнем корня. Поставить чужому
+    # логгеру INFO «просто так» нельзя - собственный уровень логгера сильнее
+    # уровня корня, и при SPOOL_LOG_LEVEL=ERROR aiosqlite стал бы, наоборот,
+    # разговорчивее остального сервиса.
+    root_level = logging.getLogger().level
+    for name, floor in SECRET_LEAKING_LOGGERS.items():
+        logging.getLogger(name).setLevel(max(root_level, floor))
 
 
 async def _check_schema(conn) -> None:
@@ -96,7 +143,6 @@ def migrate() -> None:
     from spool.migrate import MigrationsNotFoundError
     from spool.migrate import migrate as run_migrate
 
-    _setup_logging()
     try:
         asyncio.run(run_migrate())
     except MigrationsNotFoundError as exc:
@@ -111,7 +157,6 @@ def collect() -> None:
     """Запустить коллектор: слушает апдейты и пишет их в БД."""
     from spool.collector import run_all
 
-    _setup_logging()
     _check_schema_on_start()
     asyncio.run(run_all())
 
@@ -121,7 +166,6 @@ def outbox() -> None:
     """Запустить воркер отправки исходящих."""
     from spool.outbox.worker import run
 
-    _setup_logging()
     _check_schema_on_start()
     asyncio.run(run())
 
@@ -131,7 +175,6 @@ def media() -> None:
     """Запустить воркер выкачки вложений."""
     from spool.media.worker import run
 
-    _setup_logging()
     _check_schema_on_start()
     asyncio.run(run())
 
@@ -146,8 +189,6 @@ def media_backfill() -> None:
     """
     from spool.db import connect
     from spool.media.backfill import MediaDisabledError, backfill
-
-    _setup_logging()
 
     async def _run() -> None:
         async with connect() as conn:
@@ -168,15 +209,6 @@ def api() -> None:
     import uvicorn
 
     from spool.auth import check_network_exposure, check_token_is_transferable
-
-    # Раньше журнал в этой команде не настраивался вовсе: считалось, что его
-    # настроит uvicorn. Он настраивает только свои логгеры, у корневого
-    # обработчика не оказывается, и всё, что сервис пишет через log.info, -
-    # «выпущен ключ интеграции #N», отметки живости - пропадает без следа.
-    # Видны были только WARNING и выше, и лишь потому, что срабатывал
-    # logging.lastResort. Настраиваем сами и до старта сервера, чтобы записи не
-    # терялись и в стартовых проверках ниже.
-    _setup_logging()
 
     # Те же проверки выполнит lifespan, но оттуда RuntimeError доходит до
     # человека трейсбеком uvicorn с кодом выхода 3. До запуска сервера отказ -
@@ -258,13 +290,12 @@ def mcp(
     # конфиг. Иначе --stdio нечем было бы перебить SPOOL_MCP_HTTP=true.
     use_http = settings.mcp_http if http is None else http
     if not use_http:
-        # Журнал настраиваем и здесь, вопреки прежнему «у stdio логирование не
-        # трогаем». Не трогать не выходит: импорт spool.mcp.server выше уже
-        # повесил на корень обработчик MCP SDK, так что журнал в этом режиме
-        # всё равно настроен - только чужой библиотекой, мимо SPOOL_LOG_LEVEL.
-        # Свой обработчик пишет в stderr (см. _setup_logging), поэтому stdout
-        # остаётся каналом протокола, а уровень наконец слушается.
-        _setup_logging()
+        # Журнал в этом режиме настроен всё равно - вопрос только, кем: импорт
+        # spool.mcp.server выше зовёт configure_logging из MCP SDK. Настройка
+        # из callback происходит раньше этого импорта и перебивает его, так что
+        # здесь ничего делать не надо: наш обработчик пишет в stderr, stdout
+        # остаётся каналом протокола, а уровень слушается.
+        #
         # Схему проверяем здесь, до запуска транспорта: у stdio объясниться
         # потом уже негде - канал протокола это stdout, и посторонние строки в
         # нём рвут связь с клиентом. У --http ту же проверку делает run_http
@@ -273,7 +304,6 @@ def mcp(
         main()
         return
 
-    _setup_logging()
     try:
         run_http(host=host, port=port, path=path)
     except RuntimeError as exc:

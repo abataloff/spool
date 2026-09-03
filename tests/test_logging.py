@@ -19,53 +19,48 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
+import httpx
 import pytest
 import uvicorn
 from typer.testing import CliRunner
 
 from spool import cli
 from spool.config import settings
+from spool.db import connect
+
+#: Корень репозитория - того, из которого приехал импортированный `spool`, а не
+#: того, что прописан в venv: набор гоняют и из отдельной копии дерева, и
+#: подпроцессу нужно отдать ровно проверяемый код.
+REPO_ROOT = Path(cli.__file__).resolve().parent.parent
 
 #: Логгеры, которые правит uvicorn при настройке журнала. Перечислены, чтобы
-#: фикстура вернула их в исходное состояние: своя конфигурация uvicorn ставит
-#: им propagate=False, и утёкшая в соседний тест она отвязала бы их от корня.
+#: фикстура вернула их к умолчаниям перед тестом: своя конфигурация uvicorn
+#: ставит им propagate=False, и приехавшая из соседнего теста она отвязала бы
+#: их от корня ещё до того, как тест что-нибудь проверит.
 UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi")
 
 
 @pytest.fixture
-def logging_restored():
-    """Даёт тесту чистые логгеры uvicorn и возвращает всё как было после.
+def uvicorn_logging_reset():
+    """Даёт тесту логгеры uvicorn в том виде, в каком их застаёт свежий процесс.
 
-    Настройка журнала - глобальная и на весь процесс. Восстановление нужно,
-    чтобы тест не унёс с собой перехват вывода у следующих; сброс до умолчаний
-    на входе - чтобы он сам не наследовал чужую настройку: соседний тест уже
-    поднимал uvicorn с его родной конфигурацией, а та ставит логгерам uvicorn
-    propagate=False навсегда. Живой `spool api` стартует в свежем процессе, и
+    Только сброс на входе: возвращает всё как было автоиспользуемая
+    logging_restored из tests/conftest.py, одна на весь набор. Сброс нужен
+    затем, что uvicorn со своей родной конфигурацией ставит этим логгерам
+    propagate=False навсегда, а живой `spool api` стартует в чистом процессе, -
     проверять его надо в таком же состоянии, а не в остатках чужого прогона.
     """
-    root = logging.getLogger()
-    saved_root = (root.handlers[:], root.level)
-    saved_uvicorn = {
-        name: (logger.handlers[:], logger.level, logger.propagate)
-        for name, logger in ((name, logging.getLogger(name)) for name in UVICORN_LOGGERS)
-    }
     for name in UVICORN_LOGGERS:
         logger = logging.getLogger(name)
         logger.handlers[:] = []
         logger.setLevel(logging.NOTSET)
         logger.propagate = True
     yield
-    root.handlers[:] = saved_root[0]
-    root.setLevel(saved_root[1])
-    for name, (handlers, level, propagate) in saved_uvicorn.items():
-        logger = logging.getLogger(name)
-        logger.handlers[:] = handlers
-        logger.setLevel(level)
-        logger.propagate = propagate
 
 
-def test_setup_logging_applies_the_level_from_settings(logging_restored, monkeypatch, capsys):
+def test_setup_logging_applies_the_level_from_settings(monkeypatch, capsys):
     """SPOOL_LOG_LEVEL применяется к записям сервиса, а не только к uvicorn."""
     monkeypatch.setattr(settings, "log_level", "WARNING")
     cli._setup_logging()
@@ -79,7 +74,7 @@ def test_setup_logging_applies_the_level_from_settings(logging_restored, monkeyp
     assert "а это должно" in err
 
 
-def test_setup_logging_writes_to_stderr_and_leaves_stdout_alone(logging_restored, capsys):
+def test_setup_logging_writes_to_stderr_and_leaves_stdout_alone(capsys):
     """Журнал уходит в stderr: у `spool mcp` в режиме stdio stdout занят протоколом."""
     cli._setup_logging()
 
@@ -90,9 +85,7 @@ def test_setup_logging_writes_to_stderr_and_leaves_stdout_alone(logging_restored
     assert captured.out == ""
 
 
-def test_setup_logging_takes_over_a_handler_left_by_a_library(
-    logging_restored, monkeypatch, capsys
-):
+def test_setup_logging_takes_over_a_handler_left_by_a_library(monkeypatch, capsys):
     """Чужой обработчик на корне не должен отменять нашу настройку.
 
     Так и происходит: импорт `spool.mcp.server` создаёт MCPServer, а тот в
@@ -154,23 +147,101 @@ def _lines_of_one_stream(app, kwargs) -> list[str]:
     return output.getvalue().splitlines()
 
 
-def test_api_command_sets_up_logging_before_starting_the_server(
-    migrated, logging_restored, monkeypatch
-):
-    """Команда api настраивает журнал сама, а не надеется на uvicorn.
+def _assert_logging_is_set_up() -> None:
+    """Корень настроен нами: наш единственный обработчик и уровень из настроек.
 
-    DEBUG, а не WARNING: WARNING - это и есть уровень корневого логгера по
-    умолчанию, и на нём тест прошёл бы, даже если настройки не случилось.
+    Уровня мало: WARNING - это и умолчание корня, и на нём проверка прошла бы,
+    даже если настройки не случилось вовсе. Поэтому уровень берётся DEBUG, а
+    обработчик сверяется поимённо: под pytest у корня их четыре своих, и
+    команда, не настроившая журнал, разложить их в одну переменную не даст.
     """
+    root = logging.getLogger()
+    assert root.level == logging.DEBUG
+    (handler,) = root.handlers
+    assert isinstance(handler, logging.StreamHandler)
+    assert handler.formatter is not None
+    assert handler.formatter._fmt.startswith("%(asctime)s")
+
+
+#: Все команды CLI, кроме долгоживущих (`collect`, `outbox`, `media`) и самих
+#: сетевых входов - у тех своя проверка ниже, с подменённым uvicorn.run.
+#: Перечислены поимённо, а не собраны из app: список должен ломаться при
+#: появлении новой команды, чтобы её тоже осознанно сюда внесли.
+COMMANDS_WITHOUT_A_SERVER = (
+    ["migrate"],
+    ["media-backfill"],
+    ["chats"],
+    ["tail", "1"],
+    ["keys", "list"],
+    ["keys", "add", "Проверка"],
+)
+
+
+@pytest.mark.parametrize("argv", COMMANDS_WITHOUT_A_SERVER, ids=lambda argv: " ".join(argv))
+def test_every_command_sets_up_logging(migrated, monkeypatch, argv):
+    """SPOOL_LOG_LEVEL действует в любой команде, а не в тех шести, что помнили о нём.
+
+    До этого журнал настраивала каждая команда у себя, и `chats`, `tail` и все
+    `keys *` про это забывали: корень у них оставался пустым, записи уходили в
+    аварийный logging.lastResort - WARNING и выше, без формата, - а
+    SPOOL_LOG_LEVEL не значил ничего. Теперь настройка одна, в callback группы,
+    и правило у всех команд одно.
+    """
+    monkeypatch.setattr(settings, "log_level", "DEBUG")
+
+    result = CliRunner().invoke(cli.app, argv)
+
+    assert result.exit_code == 0, result.output
+    _assert_logging_is_set_up()
+
+
+def test_version_does_not_touch_logging():
+    """`--version` - единственное исключение, и оно обязано остаться исключением.
+
+    Его eager-callback печатает версию и выходит, не доходя до тела группы.
+    Настраивать журнал ради одной строки версии незачем, но проверить это
+    стоит: перенеси настройку строкой выше - и `spool --version` начнёт
+    закрывать чужие обработчики (см. force=True в _setup_logging).
+    """
+    before = logging.getLogger().handlers[:]
+
+    result = CliRunner().invoke(cli.app, ["--version"])
+
+    assert result.exit_code == 0, result.output
+    assert logging.getLogger().handlers == before
+
+
+def test_api_command_sets_up_logging_before_starting_the_server(
+    migrated, uvicorn_logging_reset, monkeypatch
+):
+    """У сетевого входа журнал настроен до старта сервера, а не отдан uvicorn."""
     monkeypatch.setattr(settings, "log_level", "DEBUG")
 
     _uvicorn_call(monkeypatch, ["api"])
 
-    assert logging.getLogger().level == logging.DEBUG
+    _assert_logging_is_set_up()
+
+
+def test_mcp_http_command_sets_up_logging_before_starting_the_server(
+    migrated, uvicorn_logging_reset, monkeypatch
+):
+    """То же у сетевого входа MCP - и вопреки MCP SDK.
+
+    Импорт spool.mcp.server внутри команды создаёт MCPServer, а тот в
+    конструкторе вешает на корень свой RichHandler. Настройка из callback
+    случается раньше импорта, поэтому чужой basicConfig застаёт корень занятым
+    и молча ничего не делает - остаётся наш обработчик и наш уровень.
+    """
+    monkeypatch.setattr(settings, "log_level", "DEBUG")
+    monkeypatch.setattr(settings, "api_token", "test-token-latin-only")
+
+    _uvicorn_call(monkeypatch, ["mcp", "--http"])
+
+    _assert_logging_is_set_up()
 
 
 def test_api_command_hands_uvicorn_a_config_that_keeps_one_stream(
-    migrated, logging_restored, monkeypatch
+    migrated, uvicorn_logging_reset, monkeypatch
 ):
     """Строки uvicorn и строки сервиса выходят одним потоком и по одному разу."""
     monkeypatch.setattr(settings, "log_level", "INFO")
@@ -184,7 +255,7 @@ def test_api_command_hands_uvicorn_a_config_that_keeps_one_stream(
 
 
 def test_mcp_http_command_hands_uvicorn_a_config_that_keeps_one_stream(
-    migrated, logging_restored, monkeypatch
+    migrated, uvicorn_logging_reset, monkeypatch
 ):
     """То же для сетевого входа MCP: у него в этом потоке «MCP слушает http://...»."""
     monkeypatch.setattr(settings, "log_level", "INFO")
@@ -262,3 +333,151 @@ def test_mcp_stdio_keeps_stdout_for_the_protocol_and_logs_to_stderr(
 
     assert "MCP слушает stdio" not in stdout
     assert bool(STDIO_STARTUP_LINE.search(stderr)) is startup_line_shown, stderr
+
+
+async def test_debug_does_not_print_sql_parameters(migrated, monkeypatch, capsys):
+    """На DEBUG в журнал не попадают значения параметров запросов.
+
+    Через параметры проходят `token_hash` и `password_hash` сессий панели и
+    `key_hash` ключей интеграций, а aiosqlite на DEBUG печатает каждый запрос
+    целиком: `LOG.debug("executing %s", functools.partial(...))`, и SQL вместе
+    со значениями лежит прямо в repr. Для воркеров так было и раньше, для
+    `spool api` и `spool mcp --http` стало новым - до этого их записи не
+    доезжали до обработчика вовсе, и включённый DEBUG у сетевого входа теперь
+    делал бы журнал, который опасно кому-нибудь показать.
+    """
+    monkeypatch.setattr(settings, "log_level", "DEBUG")
+    cli._setup_logging()
+
+    async with connect() as conn:
+        await conn.execute(
+            "SELECT * FROM admin_sessions WHERE token_hash = ?", ("хеш-сессии-панели",)
+        )
+    logging.getLogger("spool.проверка").debug("отладка своего кода")
+
+    err = capsys.readouterr().err
+    assert "хеш-сессии-панели" not in err, "значение параметра уехало в журнал"
+    assert "admin_sessions" not in err, "текст запроса уехал в журнал"
+    assert "отладка своего кода" in err, "заглушили заодно и отладку своего кода"
+
+
+def test_debug_does_not_print_the_telegram_token(monkeypatch, capsys):
+    """Токен бота не попадает в журнал даже на DEBUG - и не попадал бы на INFO.
+
+    httpx печатает адрес запроса целиком уже на INFO, а у Bot API токен лежит
+    прямо в пути: `https://api.telegram.org/bot<токен>/getUpdates`. То есть на
+    уровне по умолчанию коллектор выкладывал в журнал собственный токен бота.
+    Запрос здесь настоящий, через MockTransport: проверяется та строка, которую
+    httpx пишет сам, а не её пересказ.
+    """
+    monkeypatch.setattr(settings, "log_level", "DEBUG")
+    cli._setup_logging()
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"ok": True}))
+    with httpx.Client(
+        base_url="https://api.telegram.org/bot424242:AAHsecretBotToken", transport=transport
+    ) as client:
+        client.post("/getUpdates")
+
+    err = capsys.readouterr().err
+    assert "AAHsecretBotToken" not in err, "токен бота уехал в журнал"
+
+
+@pytest.mark.parametrize("level,shown", [("DEBUG", True), ("INFO", True), ("ERROR", False)])
+def test_the_floor_does_not_make_a_muted_logger_louder(level, shown, monkeypatch, capsys):
+    """Приглушённому логгеру задан порог, а не уровень.
+
+    Разница видна на краях. Свой уровень логгера сильнее уровня корня, поэтому
+    просто `setLevel(INFO)` означало бы, что при SPOOL_LOG_LEVEL=ERROR aiosqlite
+    один остаётся разговорчивым, когда молчит весь остальной сервис. С другой
+    стороны, глушить его до WARNING тоже нельзя: на INFO у него есть что
+    сказать - например, про исключение при закрытии соединения.
+    """
+    monkeypatch.setattr(settings, "log_level", level)
+    cli._setup_logging()
+
+    logging.getLogger("aiosqlite").info("исключение при закрытии соединения")
+
+    assert ("исключение при закрытии" in capsys.readouterr().err) is shown
+
+
+#: Мини-набор из двух тестов для проверки самой фикстуры logging_restored.
+#: Первый оставляет за собой ровно то, что оставляет любая команда CLI:
+#: basicConfig(force=True) снимает и закрывает чужие обработчики и вешает свой
+#: на поток, который вот-вот закроется (в бою - stderr, живущий до конца
+#: процесса; под pytest - буфер CliRunner). Второй просто пишет запись.
+LEAKY_PAIR = '''
+import io
+import logging
+
+
+def test_leaves_a_dead_handler_on_the_root():
+    stream = io.StringIO()
+    logging.basicConfig(stream=stream, force=True)
+    stream.close()
+
+
+def test_writes_a_record_afterwards():
+    logging.getLogger("проверка").warning("запись после чужой команды")
+'''
+
+#: conftest мини-набора: сбой записи обязан ронять тест. Штатно logging глотает
+#: его молча - печатает «--- Logging error ---» в stderr и идёт дальше, - и
+#: именно поэтому набор мог оставаться зелёным при мёртвом обработчике на корне.
+FATAL_LOGGING_ERRORS = '''
+import logging
+
+
+def _fatal(self, record):
+    raise RuntimeError("запись ушла в мёртвый обработчик")
+
+
+logging.Handler.handleError = _fatal
+'''
+
+#: Строка, которой мини-набор подключает нашу фикстуру. Импорт по имени, а не
+#: `import *`: autouse-пометка живёт на самой функции, а остальные фикстуры
+#: набора (временная база, каталог медиа) мини-набору не нужны.
+IMPORT_THE_FIXTURE = "from tests.conftest import logging_restored  # noqa: F401\n"
+
+
+@pytest.mark.parametrize("with_the_fixture", [True, False])
+def test_logging_state_is_restored_between_tests(tmp_path, with_the_fixture):
+    """Мёртвый обработчик от одного теста не доезжает до следующего.
+
+    Прогоняется мини-набор из двух тестов - отдельным процессом pytest, дважды:
+    с нашей фикстурой и без неё. Второй прогон и есть излом: без восстановления
+    состояния второй тест падает на записи в закрытый поток. Так это выглядело
+    и на всём наборе - `pytest -s tests` печатал 2917 строк «--- Logging
+    error ---», а с фатальным handleError набор разваливался на 21 упавший тест
+    и 299 ошибок, то есть зелёным был случайно.
+
+    Подпроцессом, потому что проверяется поведение pytest вокруг тестов -
+    изнутри теста его не подсмотреть. Каталог запуска временный: иначе pytest
+    подхватил бы конфигурацию репозитория, а с ней и весь набор.
+    """
+    conftest = FATAL_LOGGING_ERRORS + (IMPORT_THE_FIXTURE if with_the_fixture else "")
+    (tmp_path / "conftest.py").write_text(conftest, encoding="utf-8")
+    (tmp_path / "test_pair.py").write_text(LEAKY_PAIR, encoding="utf-8")
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", str(tmp_path)],
+        capture_output=True,
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            # Свой корень репозитория, а не тот, что прописан в venv: набор
+            # гоняют и из отдельной копии дерева.
+            "PYTHONPATH": str(REPO_ROOT),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        timeout=300,
+    )
+    output = proc.stdout.decode() + proc.stderr.decode()
+
+    if with_the_fixture:
+        assert proc.returncode == 0, output
+        assert "2 passed" in output, output
+    else:
+        assert proc.returncode != 0, output
+        assert "2 passed" not in output, output

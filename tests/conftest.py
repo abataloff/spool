@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import logging
 import shutil
 import time
 from collections.abc import Awaitable, Callable, Iterator
@@ -31,6 +32,48 @@ from spool.sources.base import Source
 API_TOKEN = "test-token-latin-only"
 
 BASE_TIME = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def logging_restored() -> Iterator[None]:
+    """Возвращает состояние logging после каждого теста.
+
+    Настройка журнала - единственная глобальная переменная, которую тест не
+    может увести к себе в tmp_path: она живёт в модуле logging на весь процесс.
+    Любая команда CLI зовёт `_setup_logging`, а он делает basicConfig(force=True)
+    - тот снимает и **закрывает** все обработчики корня, включая четыре
+    собственных обработчика pytest, и вешает свой на текущий sys.stderr, то есть
+    на буфер CliRunner, который закроется через миг после теста.
+
+    Без восстановления это не «немного грязно», а испорченный набор: caplog
+    после первой же команды перестаёт ловить записи, раздел «Captured log» у
+    упавшего теста пустеет, а каждая следующая запись в наборе тихо проваливается
+    в мёртвый обработчик - `pytest -s` печатал на это 2917 строк «--- Logging
+    error ---». Молча: logging глотает такие сбои сам. Если сделать
+    Handler.handleError фатальным, набор рассыпается - 21 упавший тест и 299
+    ошибок, - и видно, что зелёным он был случайно: спасало только то, что
+    следующая команда успевала перепривязать обработчик первой.
+
+    Снимок берётся со всех существующих логгеров, а не с одного корня: uvicorn
+    при своей конфигурации ставит `uvicorn.access` и соседям propagate=False
+    навсегда, а `_setup_logging` меняет уровень чужим логгерам (см.
+    SECRET_LEAKING_LOGGERS). Логгеры, заведённые во время теста, возвращаются к
+    умолчаниям - для них «как было» означает «как будто их не было».
+    """
+    root = logging.getLogger()
+    saved = {
+        logger: (logger.handlers[:], logger.level, logger.propagate)
+        for logger in (root, *root.manager.loggerDict.values())
+        if isinstance(logger, logging.Logger)
+    }
+    yield
+    for logger in (root, *root.manager.loggerDict.values()):
+        if not isinstance(logger, logging.Logger):
+            continue
+        handlers, level, propagate = saved.get(logger, ([], logging.NOTSET, True))
+        logger.handlers[:] = handlers
+        logger.setLevel(level)
+        logger.propagate = propagate
 
 
 @pytest.fixture(autouse=True)
