@@ -356,3 +356,32 @@ async def test_unknown_chat_type_is_throttled(conn):
     sent = await worker.process_once(conn, {"bot": source}, limiter)
 
     assert sent == 2, "супергруппа не ограничена оконным лимитом"
+
+
+# --- Старт воркера --------------------------------------------------------
+
+
+async def test_worker_refuses_to_start_on_partially_migrated_database(
+    partially_migrated, monkeypatch
+):
+    """Воркер не крутится на недокаченной базе, даже если запущен мимо CLI.
+
+    Своя проверка схемы внутри run() страхует ровно этот запуск - не командой
+    `spool outbox`, а напрямую (свой супервизор, `docker run ... python -c`), -
+    но покрыта не была: замена ensure_schema на `pass` не роняла ни одного
+    теста. Без неё воркер поднимается на базе 001-003 (outbox там уже есть) и
+    отваливается позже, невнятным `no such table` в вечном цикле перезапусков.
+
+    wait_for, а не голый await: пропажа проверки не даёт исключения, а уводит
+    воркер в бесконечный цикл, и тест обязан покраснеть, а не повиснуть.
+    """
+    source = FakeSource(label="bot")
+    monkeypatch.setattr(worker, "build_sources", lambda: [source])
+    monkeypatch.setattr(settings, "outbox_poll_interval", 0.01)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        await asyncio.wait_for(worker.run(), timeout=5.0)
+
+    assert "004_admin.sql" in str(excinfo.value), f"не названо, чего не хватает: {excinfo.value}"
+    assert "spool migrate" in str(excinfo.value), "не сказано, что выполнить"
+    assert source.closed, "источник не закрыт: соединение с Telegram осталось висеть"

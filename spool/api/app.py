@@ -23,7 +23,7 @@ from spool.auth import (
 from spool.config import settings
 from spool.db import connect
 from spool.media.serve import MediaUnavailableError, resolve_media_file
-from spool.migrate import ensure_schema
+from spool.migrate import ensure_schema, schema_state
 
 logger = logging.getLogger(__name__)
 
@@ -150,12 +150,26 @@ class MarkReadRequest(BaseModel):
 
 @app.get("/health")
 async def health() -> dict[str, str]:
-    """Единственный эндпоинт без токена - только статус и версия, ничего
-    чувствительного сюда добавлять нельзя."""
+    """Единственный эндпоинт без токена - статус, версия и состояние схемы;
+    ничего чувствительного сюда добавлять нельзя."""
     async with connect() as conn:
-        await conn.execute("SELECT 1")
+        # Заодно и проверка живости базы: состояние схемы читается запросами к
+        # ней, так что прежний отдельный SELECT 1 ничего бы не добавил.
+        #
+        # Состояние схемы здесь потому, что расхождение версии образа с версией
+        # базы иначе живёт в одной строке лога, напечатанной при старте: откат
+        # образа на версию младше базы сервис переживает с предупреждением - и
+        # мониторинг, который дёргает /health, остаётся зелёным сколь угодно
+        # долго при заведомо несогласованной схеме.
+        state = await schema_state(conn)
+    # Ответ остаётся 200 и при "ahead": на такой схеме сервис чаще всего
+    # работает, а откат образа - уже аварийная мера, и healthcheck в compose
+    # начал бы перезапускать единственный поднявшийся контейнер. Поэтому
+    # отвечаем «жив», а расхождение отдаём полем - его читают мониторинг и
+    # человек, а не рестарт-политика Docker.
+    #
     # Версию отдаём наружу, чтобы по живому сервису было видно, какой образ крутится.
-    return {"status": "ok", "version": __version__}
+    return {"status": "ok", "version": __version__, "schema": state}
 
 
 @protected.get("/chats")

@@ -10,7 +10,7 @@ import pytest
 
 from spool import migrate as migrate_module
 from spool.db import connect
-from spool.migrate import ensure_schema, migrate
+from spool.migrate import ensure_schema, migrate, schema_state
 from tests.conftest import MIGRATIONS_LEFT_UNAPPLIED, scalar
 
 
@@ -447,6 +447,49 @@ async def test_expected_migrations_come_from_the_package_not_the_working_directo
         await ensure_schema(conn)
 
 
+# --- Состояние схемы одним словом (для /health) ------------------------------
+
+
+async def test_schema_state_is_ok_when_database_matches_the_package(migrated):
+    """Полная база - `ok`. Иначе тревога звучала бы всегда и не значила бы ничего."""
+    async with connect() as conn:
+        assert await schema_state(conn) == "ok"
+
+
+async def test_schema_state_is_ahead_when_database_knows_a_migration_package_does_not(migrated):
+    """Откат образа на версию младше базы. Отдельно от ensure_schema: та на такой
+    схеме только пишет в лог, и по логу мониторинг ничего не узнает."""
+    async with connect() as conn:
+        await conn.execute("INSERT INTO schema_migrations (name) VALUES ('099_из_будущего.sql')")
+
+        assert await schema_state(conn) == "ahead"
+
+
+async def test_schema_state_is_behind_on_a_partially_migrated_database(partially_migrated):
+    """Недокаченная база - `behind`, и без исключения.
+
+    Через /health это состояние видно редко: такая база не даёт входу
+    стартовать. Но функция обязана отвечать на любой базе - файл могут
+    подменить под работающим сервисом, восстановив его из старого бэкапа.
+    """
+    async with connect() as conn:
+        assert await schema_state(conn) == "behind"
+
+
+async def test_schema_state_calls_a_database_both_ahead_and_behind_behind(partially_migrated):
+    """Разом отставшая и ушедшая вперёд база - это `behind`.
+
+    Недостача опаснее излишка: на лишних миграциях сервис чаще всего работает,
+    а на недостающих таблицах отваливаются запросы. Порядок проверок важен -
+    при обратном тревога назвала бы починкой возврат старого образа, тогда как
+    чинится это накатом миграций.
+    """
+    async with connect() as conn:
+        await conn.execute("INSERT INTO schema_migrations (name) VALUES ('099_из_будущего.sql')")
+
+        assert await schema_state(conn) == "behind"
+
+
 # --- Ни один вход не стартует на недокаченной базе ---------------------------
 
 
@@ -497,4 +540,44 @@ def test_no_entry_point_starts_on_partially_migrated_database(
     for name in MIGRATIONS_LEFT_UNAPPLIED:
         assert name in result.output, f"в отказе не назван {name}: {result.output}"
     assert "spool migrate" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_entry_point_refuses_cleanly_when_package_has_no_migrations(
+    migrated, tmp_path, monkeypatch
+):
+    """Пакет, собранный без миграций, отказывает так же внятно, как недокаченная база.
+
+    Держится это на типе: MigrationsNotFoundError наследуется от RuntimeError,
+    а вход в cli.py ловит именно RuntimeError - один обработчик на обе причины
+    «стартовать нельзя». Разорви наследование, и вместо строки про пересборку
+    человек получит голое исключение: код выхода тот же, но по нему не видно,
+    что чинится это не командой `spool migrate`, а сборкой образа.
+
+    Через `spool collect`, а не через `spool migrate`: та ловит этот тип по
+    имени и на наследование не опирается вовсе.
+    """
+    from typer.testing import CliRunner
+
+    from spool import cli as cli_module
+
+    empty = tmp_path / "no_migrations"
+    empty.mkdir()
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", empty)
+
+    async def never_runs() -> None:
+        raise AssertionError("вход стартовал на пакете без миграций")
+
+    monkeypatch.setattr("spool.collector.run_all", never_runs)
+
+    result = CliRunner().invoke(cli_module.app, ["collect"])
+
+    assert result.exit_code == 1, result.output
+    assert not isinstance(result.exception, migrate_module.MigrationsNotFoundError), (
+        "отказ вылетел исключением мимо обработчика: cli ловит RuntimeError, "
+        "а MigrationsNotFoundError перестал им быть"
+    )
+    assert "пакет собран без файлов миграций" in result.output, (
+        f"человеку не сказали, что чинится это пересборкой: {result.output}"
+    )
     assert "Traceback" not in result.output

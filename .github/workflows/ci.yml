@@ -107,6 +107,100 @@ jobs:
           print(f"схема на месте, применено миграций: {len(applied)}")
           PY
 
+      # Обратная проверка к предыдущей: на недокаченной базе ни один вход не
+      # обязан подниматься. Прогон существовал только в описаниях PR, а стоит
+      # он ровно тут - на собранном пакете: проверка схемы сверяется со
+      # списком миграций из него самого, и в дереве репозитория этот список
+      # сходится случайно.
+      #
+      # Входы перечислены все: проверка живёт у них в разных местах (у
+      # коллектора и воркеров - в цикле, у сетевых входов - до запуска чужого
+      # сервера), так что пропущенный вход - это ровно тот сервис, который
+      # снова стартует вполсхемы. Отказ обязан быть внятным: код 1 (по exit 0
+      # оркестратор счёл бы остановку штатной) и строка с именем недостающей
+      # миграции - её читают в логе контейнера.
+      - name: Refuse to start on a partially migrated database
+        run: |
+          # Из каталога, где нет spool/: иначе sys.path подхватит дерево
+          # репозитория, и проверяться будет оно, а не установленный пакет -
+          # на этом уже спотыкался шаг с шаблонами панели.
+          mkdir -p /tmp/partial && cd /tmp/partial
+          # Недокаченная база: накатываем все миграции пакета, кроме последней,
+          # и отмечаем их в schema_migrations руками. `spool migrate` не
+          # годится - он довёл бы схему до конца, а нужна ровно та установка,
+          # на которой сервис обязан отказаться стартовать.
+          /tmp/venv/bin/python - <<'PY'
+          import sqlite3
+          import sys
+          from importlib.resources import files
+
+          migrations = sorted(
+              (p for p in files("spool").joinpath("migrations").iterdir()
+               if p.name.endswith(".sql")),
+              key=lambda p: p.name,
+          )
+          if len(migrations) < 2:
+              sys.exit("в пакете меньше двух миграций - недокаченную базу не изобразить")
+
+          conn = sqlite3.connect("/tmp/partial/spool.db")
+          conn.execute(
+              "CREATE TABLE schema_migrations (name TEXT PRIMARY KEY,"
+              " applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now')))"
+          )
+          for path in migrations[:-1]:
+              conn.executescript(path.read_text())
+              conn.execute("INSERT INTO schema_migrations (name) VALUES (?)", (path.name,))
+          conn.commit()
+
+          with open("/tmp/partial/missing.txt", "w") as f:
+              f.write(migrations[-1].name)
+          print(f"база докачена до {migrations[-2].name}, не накачена {migrations[-1].name}")
+          PY
+
+          missing=$(cat /tmp/partial/missing.txt)
+          failed=0
+          for entry in "collect" "outbox" "media" "api" "mcp" "mcp --http"; do
+            # timeout: при пропаже проверки сетевой вход поднимется и будет
+            # слушать вечно, а шаг обязан упасть, а не висеть до отмены job.
+            # Условие вместо голого вызова - потому что ненулевой код здесь
+            # ожидаемый, а `bash -e` иначе оборвал бы шаг на первом же входе.
+            if output=$(SPOOL_DATABASE_PATH=/tmp/partial/spool.db \
+                        timeout 60 /tmp/venv/bin/spool $entry 2>&1); then
+              code=0
+            else
+              code=$?
+            fi
+            if [ "$code" -ne 1 ]; then
+              echo "ОШИБКА: spool $entry завершился с кодом $code вместо 1"
+              echo "$output"
+              failed=1
+              continue
+            fi
+            # Имя недостающей миграции обязательно: без него мимо проверки
+            # прошёл бы любой другой отказ с кодом 1 - скажем, «не настроен ни
+            # один источник», - и шаг зеленел бы, ничего не проверяя.
+            case "$output" in
+              *"$missing"*) ;;
+              *) echo "ОШИБКА: spool $entry не назвал недостающую миграцию $missing"
+                 echo "$output"
+                 failed=1
+                 continue ;;
+            esac
+            case "$output" in
+              *"spool migrate"*) ;;
+              *) echo "ОШИБКА: spool $entry не сказал, что выполнить"
+                 echo "$output"
+                 failed=1
+                 continue ;;
+            esac
+            echo "spool $entry: отказ с кодом 1, недостающая миграция названа"
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "вход стартовал на недокаченной базе или отказал невнятно"
+            exit 1
+          fi
+
       # Шаблоны и статика панели - такие же не-.py файлы, как миграции, и ровно
       # так же могут потеряться при правке сборки; миграции однажды не попали в
       # образ, и сервис молча не работал. Потеря panel.css и panel.js тише
