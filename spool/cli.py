@@ -285,6 +285,22 @@ def tail(chat_id: int, limit: int = 20) -> None:
 keys_app = typer.Typer(help="Ключи интеграций: выпуск, список, отзыв.")
 app.add_typer(keys_app, name="keys")
 
+#: Границы того, что принимает `spool keys add`. Сто лет и двести символов -
+#: то же, что и у формы панели (MAX_EXPIRES_DAYS/MAX_KEY_NAME_LENGTH в
+#: spool/admin/routes.py): две двери к одному замку не должны разъезжаться.
+#:
+#: Своя копия, а не импорт оттуда, - по той же причине, по которой routes.py
+#: держит свою копию _local_time вместо импорта из этого модуля: там за
+#: константой приехали бы fastapi и jinja2, тут - typer и весь CLI. Ради двух
+#: чисел тащить в чужой процесс полпакета - плохой обмен, и зависимость
+#: получилась бы круговой.
+#:
+#: Верхняя граница срока нужна не для красоты: без неё `--expires-days`
+#: с 99999999 роняет команду трейсбеком OverflowError («date value out of
+#: range»), а с 10**20 - трейсбеком уже из timedelta.
+MAX_EXPIRES_DAYS = 36525
+MAX_KEY_NAME_LENGTH = 200
+
 
 def _format_key_time(value: str | None) -> str:
     """Время из базы в вид для чтения глазами - в местной зоне и с её пометкой.
@@ -380,10 +396,26 @@ def keys_add(
     if not name.strip():
         typer.echo("Имя ключа пустое: по нему потом узнают, чей это ключ.", err=True)
         raise typer.Exit(code=1)
+    if len(name.strip()) > MAX_KEY_NAME_LENGTH:
+        typer.echo(
+            f"Имя ключа длиннее {MAX_KEY_NAME_LENGTH} символов: это подпись "
+            "«чей это ключ», а не описание интеграции.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
     if expires_days is not None and expires_days < 1:
         # Ноль и отрицательное дали бы ключ, истёкший в момент выпуска, - это
         # почти наверняка опечатка, а не желание выпустить мёртвый ключ.
         typer.echo("--expires-days должен быть положительным числом дней.", err=True)
+        raise typer.Exit(code=1)
+    if expires_days is not None and expires_days > MAX_EXPIRES_DAYS:
+        # Проверяем до timedelta: на больших числах переполняется уже она сама,
+        # и вместо строки с объяснением в терминал приезжает трейсбек.
+        typer.echo(
+            f"--expires-days больше {MAX_EXPIRES_DAYS} дней (это сто лет). Ключ "
+            "на такой срок - это бессрочный ключ: не указывайте --expires-days.",
+            err=True,
+        )
         raise typer.Exit(code=1)
 
     expires_at = (

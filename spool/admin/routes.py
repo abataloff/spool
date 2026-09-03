@@ -143,6 +143,28 @@ SECURITY_HEADERS = {
     "Content-Security-Policy": ADMIN_CSP,
 }
 
+#: Заголовок страниц панели: ни в какой кеш их не класть.
+#:
+#: Нужен не «на всякий случай»: страница выпуска ключа обещает жирным шрифтом,
+#: что значение показывается один раз, а без этого заголовка браузер честно
+#: кладёт ответ с живым секретом и в back/forward-кеш, и в дисковый. Кнопка
+#: «Назад» после этого рисует значение заново, не спрашивая сервер вовсе
+#: (`transferSize: 0`), - и `_take_issued_value` про такой показ не знает.
+#: Отзыв сессии на осевшую в кеше копию тоже не действует: секрет останется
+#: рабочим и достанется тому, кто доберётся до браузера позже. В Chrome
+#: no-store заодно выключает для страницы bfcache.
+#:
+#: Не в SECURITY_HEADERS намеренно: их middleware в spool/api/app.py ставит
+#: `update`'ом на всё, что начинается с /admin, и затёр бы у /admin/static/*
+#: `public, max-age=31536000, immutable` - стили и скрипт снова ходили бы за
+#: 304 на каждый переход. Поэтому заголовок ставится на ответе `_page`, то есть
+#: ровно на HTML страниц, - см. тест test_static_files_are_cacheable_by_the_browser.
+#:
+#: На все страницы, а не только на «Интеграции»: в разметке остальных лежат
+#: переписка, номера чатов и CSRF-токен сессии, и оставлять их в кеше браузера
+#: после выхода из панели незачем.
+PAGE_HEADERS = {"Cache-Control": "no-store"}
+
 
 def _page(
     request: Request, name: str, session: dict, status_code: int = 200, **context: Any
@@ -163,6 +185,7 @@ def _page(
             **context,
         },
         status_code=status_code,
+        headers=PAGE_HEADERS,
     )
 
 
@@ -527,6 +550,49 @@ _issued_values: dict[str, tuple[int, str, float]] = {}
 #: вкладку, оборвалась сеть) - секрету незачем лежать в памяти до перезапуска.
 ISSUED_VALUE_TTL = 300.0
 
+#: Cookie с номером ключа, значение которого ещё не показывали. Подробности -
+#: у `_pending_key_id`.
+PENDING_KEY_COOKIE = "spool_pending_key"
+
+#: Сколько живёт эта пометка. Заведомо дольше ISSUED_VALUE_TTL: значение к тому
+#: моменту уже выметено из памяти, а сказать «ключ #N выпущен, а значение вы так
+#: и не увидели» надо как раз тому, кто вернулся в панель позже.
+PENDING_KEY_COOKIE_TTL = 24 * 60 * 60
+
+#: Верхняя граница срока действия ключа - сто лет.
+#:
+#: Без неё `datetime.now(UTC) + timedelta(days=...)` падает на пользовательском
+#: вводе: 99999999 даёт OverflowError «date value out of range», 10**20 -
+#: OverflowError уже внутри timedelta. Человек получал голую 500 с трейсбеком
+#: ровно там, где страница обещает объяснить, что введено не так.
+#:
+#: Сто лет, а не «лишь бы не переполнилось» (datetime.max - это ~2.9 млн дней):
+#: граница должна читаться как осмысленный предел, а не как разрядность типа.
+#: Сто лет - это уже «бессрочно» на языке людей, и для такого ключа в форме
+#: есть честный способ сказать это прямо - пустое поле.
+MAX_EXPIRES_DAYS = 36525
+
+#: Верхняя граница имени ключа. Имя - подпись «чей это ключ», а не описание:
+#: «Claude Code на ноутбуке» укладывается с запасом. Без границы имя в 100 000
+#: символов доезжало и до базы, и до разметки списка - страница после этого
+#: весит сотни килобайт. Это не защита (форму заполняет тот же администратор,
+#: которому панель и так принадлежит), а опрятность.
+MAX_KEY_NAME_LENGTH = 200
+
+#: Текст ошибки sqlite про отсутствующую таблицу ключей.
+#:
+#: Своя копия, а не импорт из spool/auth.py: там она жила ради фолбэка «нет
+#: таблицы - работаем по SPOOL_API_TOKEN», и #32 убрал её вместе с фолбэком -
+#: ни один вход теперь не стартует, пока не накачены все миграции пакета.
+#: Панели она всё же нужна: схему можно откатить под уже работающим процессом
+#: (восстановили старый дамп), и вкладка, открытая до этого, должна получить
+#: команду `spool migrate`, а не трейсбек.
+#:
+#: Сверяем вместе с именем таблицы, а не по одной подстроке «no such table»: та
+#: матчит любую отсутствующую таблицу, и поломка чужой части схемы молча
+#: выдавалась бы за непринятую миграцию 005.
+MISSING_KEYS_TABLE_ERROR = "no such table: integration_keys"
+
 
 def _remember_issued_value(session: dict, key_id: int, value: str) -> None:
     """Кладёт значение до первого показа. Подробности - у _issued_values.
@@ -556,6 +622,33 @@ def _take_issued_value(session: dict) -> tuple[int, str] | None:
         return None
     key_id, value, deadline = stored
     return None if deadline <= time.monotonic() else (key_id, value)
+
+
+def _is_missing_keys_table(exc: aiosqlite.OperationalError) -> bool:
+    """Та ли это ошибка базы, которая чинится `spool migrate`. См. MISSING_KEYS_TABLE_ERROR."""
+    return MISSING_KEYS_TABLE_ERROR in str(exc)
+
+
+def _pending_key_id(request: Request) -> int | None:
+    """Номер ключа, значение которого выпустили, но так и не показали.
+
+    Перезапуск процесса ровно между выпуском и показом теряет значение молча:
+    строка в базе есть, ключ действует бессрочно, а показать его уже нечем - и
+    отличить это от обычной загрузки списка было нельзя. Пометка закрывает
+    ровно эту щель: POST кладёт номер ключа в cookie, а GET, не нашедший
+    значения в памяти, по ней и говорит, что случилось.
+
+    В cookie, а не в admin_sessions: пометка обязана пережить перезапуск, а
+    единственное, что его переживает, - это база и браузер. Колонка в базе
+    потребовала бы миграции ради одного флага; cookie живёт у того же браузера,
+    что и сессия, и приезжает обратно тем же запросом. Секрета в ней нет -
+    номер ключа и так стоит первой колонкой в списке и уходит в лог выпуска.
+
+    Разбираем строго: значение приходит из запроса, и `int()` на нём - это
+    ValueError на «abc» посреди отрисовки страницы.
+    """
+    raw = request.cookies.get(PENDING_KEY_COOKIE, "")
+    return int(raw) if raw.isascii() and raw.isdigit() else None
 
 
 def _local_time(value: str | None) -> str:
@@ -615,6 +708,7 @@ async def _integrations_page(
     request: Request,
     session: dict,
     issued: tuple[int, str] | None = None,
+    lost: int | None = None,
     error: str | None = None,
     status_code: int = 200,
 ) -> Response:
@@ -630,7 +724,7 @@ async def _integrations_page(
         async with connect() as conn:
             rows = await repository.list_integration_keys(conn)
     except aiosqlite.OperationalError as exc:
-        if auth.MISSING_KEYS_TABLE_ERROR not in str(exc):
+        if not _is_missing_keys_table(exc):
             raise
         # Сервис обновили, а миграцию 005 не накатили. Пятисотка была бы здесь
         # молчанием: из неё не следует, что чинится это одной командой. Форму
@@ -642,6 +736,7 @@ async def _integrations_page(
             status_code=503,
             keys=None,
             issued=None,
+            lost=None,
             error=None,
             **context,
         )
@@ -650,6 +745,11 @@ async def _integrations_page(
     if issued is not None:
         key_id, value = issued
         shown = {"value": value, "key": next((k for k in keys if k["id"] == key_id), None)}
+    # Про потерю говорим только про ключ, который в базе есть и ещё не отозван:
+    # на отозванный человек уже отреагировал, и повторять ему нечего.
+    lost_key = None
+    if shown is None and lost is not None:
+        lost_key = next((k for k in keys if k["id"] == lost and k["revocable"]), None)
     return _page(
         request,
         "integrations.html",
@@ -657,6 +757,7 @@ async def _integrations_page(
         status_code=status_code,
         keys=keys,
         issued=shown,
+        lost=lost_key,
         error=error,
         **context,
     )
@@ -667,7 +768,15 @@ async def integrations_page(request: Request) -> Response:
     session = await _current_session(request)
     if not session:
         return _login_redirect()
-    return await _integrations_page(request, session, issued=_take_issued_value(session))
+    issued = _take_issued_value(session)
+    pending = _pending_key_id(request)
+    response = await _integrations_page(request, session, issued=issued, lost=pending)
+    if pending is not None:
+        # Пометка одноразовая, как и сам показ: этот ответ либо показал
+        # значение, либо объяснил, что показывать нечего, - и во второй раз
+        # говорить про ключ #N уже нечего.
+        response.delete_cookie(PENDING_KEY_COOKIE, path="/admin")
+    return response
 
 
 @router.post("/integrations/issue")
@@ -692,20 +801,36 @@ async def issue_integration_key(
             error="Имя ключа пустое: по нему потом узнают, чей это ключ.",
             status_code=400,
         )
+    if len(name) > MAX_KEY_NAME_LENGTH:
+        return await _integrations_page(
+            request,
+            session,
+            error=(
+                f"Имя ключа длиннее {MAX_KEY_NAME_LENGTH} символов. Это подпись "
+                "«чей это ключ», а не описание интеграции."
+            ),
+            status_code=400,
+        )
     # Срок разбираем сами, а не объявляем поле числом: на «сто дней» FastAPI
     # ответил бы заготовкой 422 с английским текстом про валидацию вместо
     # страницы, на которой видно, что именно введено не так.
     expires_at = None
-    if expires_days.strip():
-        try:
-            days = int(expires_days)
-        except ValueError:
+    raw_days = expires_days.strip()
+    if raw_days:
+        # Разбираем строже, чем int(): тот щедрее подписи поля - принимает
+        # «+7», «1_0» (это десять) и не-ASCII цифры, так что арабо-индийская
+        # «٥» молча давала пятидневный ключ. Минус пропускаем сюда намеренно:
+        # он доедет до проверки ниже и получит объяснение про положительное
+        # число вместо общего «задаётся числом дней».
+        digits = raw_days.removeprefix("-")
+        if not (digits.isascii() and digits.isdigit()):
             return await _integrations_page(
                 request,
                 session,
                 error="Срок действия задаётся числом дней - или оставьте поле пустым.",
                 status_code=400,
             )
+        days = int(raw_days)
         if days < 1:
             # Ноль и отрицательное дали бы ключ, истёкший в момент выпуска, -
             # это почти наверняка опечатка, а не желание выпустить мёртвый ключ.
@@ -715,16 +840,47 @@ async def issue_integration_key(
                 error="Срок действия должен быть положительным числом дней.",
                 status_code=400,
             )
+        if days > MAX_EXPIRES_DAYS:
+            # Проверяем до timedelta: на 10**20 переполняется уже она сама, и
+            # человек получал 500 с трейсбеком вместо страницы с объяснением.
+            return await _integrations_page(
+                request,
+                session,
+                error=(
+                    f"Срок действия больше {MAX_EXPIRES_DAYS} дней (это сто лет). "
+                    "Ключ на такой срок - это бессрочный ключ: оставьте поле пустым."
+                ),
+                status_code=400,
+            )
         expires_at = datetime.now(UTC) + timedelta(days=days)
 
-    value, row = await auth.issue_key(name, expires_at)
+    try:
+        value, row = await auth.issue_key(name, expires_at)
+    except aiosqlite.OperationalError as exc:
+        if not _is_missing_keys_table(exc):
+            raise
+        # Ровно то же, что видит GET в этом состоянии: 503 и команда, которой
+        # чинится. Сюда попадают из вкладки, открытой до отката схемы, - и
+        # трейсбек там объясняет меньше всего.
+        return await _integrations_page(request, session)
     # В лог - номер и имя, но не значение: журнал переживает и вкладку, и
     # страницу, а значение ключа за пределами одного показа существовать не должно.
     log.info("Панель: выпущен ключ интеграции #%s «%s»", row["id"], row["name"])
     _remember_issued_value(session, row["id"], value)
     # 303 на GET, как и у остальных действий панели: обновление страницы после
     # показа не должно выпускать второй ключ.
-    return RedirectResponse("/admin/integrations", status_code=303)
+    response = RedirectResponse("/admin/integrations", status_code=303)
+    # Пометка «значение ключа #N ещё не показывали» - см. _pending_key_id.
+    # Номер ключа, а не значение: значение в адресах и заголовках не появляется.
+    response.set_cookie(
+        PENDING_KEY_COOKIE,
+        str(row["id"]),
+        httponly=True,
+        samesite="strict",
+        max_age=PENDING_KEY_COOKIE_TTL,
+        path="/admin",
+    )
+    return response
 
 
 @router.post("/integrations/{key_id}/revoke")
@@ -743,13 +899,19 @@ async def revoke_integration_key(
         return HTMLResponse("Отзыв не подтверждён", status_code=400)
 
     rows: list[dict[str, Any]] = []
-    async with connect() as conn:
-        async with transaction(conn):
-            revoked = await repository.revoke_integration_key(conn, key_id)
-        if not revoked:
-            # «Нет такого» и «уже отозван» чинятся по-разному, поэтому и
-            # отвечаем по-разному, а не общим «не вышло».
-            rows = await repository.list_integration_keys(conn)
+    try:
+        async with connect() as conn:
+            async with transaction(conn):
+                revoked = await repository.revoke_integration_key(conn, key_id)
+            if not revoked:
+                # «Нет такого» и «уже отозван» чинятся по-разному, поэтому и
+                # отвечаем по-разному, а не общим «не вышло».
+                rows = await repository.list_integration_keys(conn)
+    except aiosqlite.OperationalError as exc:
+        if not _is_missing_keys_table(exc):
+            raise
+        # То же, что и у выпуска выше: 503 с командой, а не голая пятисотка.
+        return await _integrations_page(request, session)
     if not revoked:
         row = next((row for row in rows if row["id"] == key_id), None)
         if row is None:
