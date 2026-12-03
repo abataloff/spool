@@ -312,7 +312,9 @@ def test_every_declared_route_asks_for_a_token(client, chat_id, method, path):
     Перечень областей - это только «что кому можно»; если эндпоинт при этом
     добавлен мимо защищённого роутера, спрашивать про область не у кого.
     """
-    url = path.format(chat_id=chat_id, media_id=1)
+    url = path.format(
+        chat_id=chat_id, media_id=1, external_chat_id="100", external_message_id=1
+    )
 
     assert client.request(method, url, json={}).status_code == 401
 
@@ -445,6 +447,7 @@ EXPECTED_REST_SCOPES = {
     ("GET", "/chats/{chat_id}/messages"): "read",
     ("GET", "/search"): "read",
     ("GET", "/media/{media_id}"): "read",
+    ("GET", "/reactions/{external_chat_id}/{external_message_id}"): "read",
     ("POST", "/cursors"): "read",
     ("POST", "/messages"): "write",
 }
@@ -477,7 +480,12 @@ def rest_call(client, token, method, path, chat_id, media_id):
     queries = {("GET", "/search"): {"q": "привет"}}
     return client.request(
         method,
-        path.format(chat_id=chat_id, media_id=media_id),
+        path.format(
+            chat_id=chat_id,
+            media_id=media_id,
+            external_chat_id="100",
+            external_message_id=1,
+        ),
         headers={"X-Spool-Token": token},
         json=bodies.get((method, path)),
         params=queries.get((method, path)),
