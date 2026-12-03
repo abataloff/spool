@@ -686,7 +686,9 @@ async def test_foreign_host_is_rejected_without_the_setting(mcp_behind_proxy):
 
     Это и есть симптом #45: nginx с `proxy_set_header Host $host` передаёт
     внешнее имя, транспорт streamable-http видит не петлю и отвечает 421
-    «Invalid Host header» - причём до проверки токена дела уже не доходит.
+    «Invalid Host header». Токен при этом уже принят - проверка обёрнута
+    снаружи транспорта, см. test_token_is_checked_before_the_host, - то есть
+    отказ случается на верном токене, и администратор ищет причину не там.
     Настройка по умолчанию ничего не ослабляет, и эта проверка сторожит
     именно это.
     """
