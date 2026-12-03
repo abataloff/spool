@@ -128,9 +128,14 @@ async def run_source(source: Source) -> None:
                     await repository.set_cursor_state(conn, account_id, cursor_state)
 
                 if stored:
+                    # Реакции считаются отдельной цифрой, а не растворяются в
+                    # «сообщений: 0»: апдейт реакций сообщений не приносит, и
+                    # по журналу иначе не отличить «реакции идут и пишутся» от
+                    # «Telegram их не шлёт» - а лечится это по-разному.
                     log.info(
-                        "[%s] Апдейт %s сохранён, сообщений: %s",
-                        source.label, update.external_update_id, len(update.messages),
+                        "[%s] Апдейт %s сохранён, сообщений: %s, реакций: %s",
+                        source.label, update.external_update_id,
+                        len(update.messages), len(update.reactions),
                     )
                 else:
                     log.debug(

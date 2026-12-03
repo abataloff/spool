@@ -1,13 +1,22 @@
 """Коллектор: контракт at-least-once и поведение на ненакаченной базе."""
 
 import asyncio
+import logging
 
 import pytest
 
 from spool import collector, repository
 from spool.db import connect
+from spool.models import NormalizedChat, NormalizedReaction, NormalizedUpdate
 from spool.sources.telegram.client import TelegramError
-from tests.conftest import FakeSource, make_message, make_update, scalar, wait_until
+from tests.conftest import (
+    BASE_TIME,
+    FakeSource,
+    make_message,
+    make_update,
+    scalar,
+    wait_until,
+)
 
 
 async def stored_update_ids(conn) -> list[int]:
@@ -297,3 +306,32 @@ async def test_failing_heartbeat_does_not_replace_the_real_error(monkeypatch, co
 
     assert started.is_set(), "биение не успело упасть - тест ничего не проверил"
     assert excinfo.value.code == 401, "наружу ушла ошибка биения вместо настоящей"
+
+
+async def test_log_counts_reactions_separately_from_messages(conn, caplog):
+    """В журнале у апдейта реакций своя цифра, а не «сообщений: 0».
+
+    Апдейт реакций сообщений не приносит, и со счётчиком одних сообщений
+    запись о нём неотличима от пустой. Разбирать по такому журналу «реакции на
+    канал не появляются» нечем: «апдейты реакций идут и пишутся» и «Telegram их
+    не шлёт, потому что бот не администратор или allowed_updates не доехал» -
+    две разные причины с разным лечением.
+    """
+    reaction_update = NormalizedUpdate(
+        external_update_id=1234,
+        payload={"update_id": 1234},
+        reactions=[
+            NormalizedReaction(
+                chat=NormalizedChat(external_chat_id="-1001234567890", type="channel"),
+                external_message_id=55,
+                date=BASE_TIME,
+                reactions=[{"type": "emoji", "emoji": "👍", "total_count": 3}],
+            )
+        ],
+    )
+
+    with caplog.at_level(logging.INFO):
+        await collector.run_source(FakeSource("bot", [reaction_update]))
+
+    stored = [r.getMessage() for r in caplog.records if "Апдейт 1234 сохранён" in r.getMessage()]
+    assert stored == ["[bot] Апдейт 1234 сохранён, сообщений: 0, реакций: 1"]

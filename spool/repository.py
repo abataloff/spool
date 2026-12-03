@@ -475,8 +475,16 @@ async def get_reactions(
 
     Источник - снимок счётчиков (каналы). Если его нет, раскладка считается из
     поимённых реакций (группы): так один и тот же ответ получается и там, и
-    там. Снимок приоритетнее: в нём учтены реакции, которых в поимённых нет
-    (анонимные и от аккаунтов, чьи апдейты боту не приходят).
+    там. Снимок при прочих равных приоритетнее: в нём учтены реакции, которых
+    в поимённых нет (анонимные и от аккаунтов, чьи апдейты боту не приходят).
+
+    Обе таблицы по одному сообщению заполнены разом редко, но заполнены: чат
+    меняет анонимность реакций, и Telegram переключается с одного типа апдейта
+    на другой. Безусловный приоритет снимка в этом случае прятал бы всё, что
+    пришло после него, навсегда - пустой снимок «все реакции сняли» отдавал бы
+    ноль поверх накопленных поимённых реакций. Поэтому выбирается тот источник,
+    чей последний апдейт свежее; одинаково датированные решаются в пользу
+    снимка - он полнее.
 
     updated_at - время апдейта по Telegram, а не момент записи: по нему
     потребитель понимает, насколько свежа раскладка. У пустой - None.
@@ -493,24 +501,29 @@ async def get_reactions(
     ) as cursor:
         snapshot = await cursor.fetchone()
 
-    if snapshot is not None:
+    async with conn.execute(
+        """
+        SELECT reactions, reaction_date
+        FROM message_reaction_actors
+        WHERE external_chat_id = :chat AND external_message_id = :message
+        """,
+        {"chat": external_chat_id, "message": external_message_id},
+    ) as cursor:
+        rows = [row_to_dict(row) for row in await cursor.fetchall()]
+    # Свежесть поимённой раскладки определяет самый поздний из учтённых
+    # апдейтов. Даты лежат TEXT в UTC, поэтому сравниваются как строки.
+    actors_date = max((row["reaction_date"] for row in rows), default=None)
+
+    if snapshot is not None and (
+        actors_date is None or snapshot["reaction_date"] >= actors_date
+    ):
         reactions = load_json(snapshot["reactions"]) or []
         total_count = snapshot["total_count"]
         updated_at = snapshot["reaction_date"]
     else:
-        async with conn.execute(
-            """
-            SELECT reactions, reaction_date
-            FROM message_reaction_actors
-            WHERE external_chat_id = :chat AND external_message_id = :message
-            """,
-            {"chat": external_chat_id, "message": external_message_id},
-        ) as cursor:
-            rows = [row_to_dict(row) for row in await cursor.fetchall()]
         reactions = _counts_from_actors(rows)
         total_count = sum(item["total_count"] for item in reactions)
-        # Свежесть раскладки определяет самый поздний из учтённых апдейтов.
-        updated_at = max((row["reaction_date"] for row in rows), default=None)
+        updated_at = actors_date
 
     return {
         "external_chat_id": external_chat_id,
