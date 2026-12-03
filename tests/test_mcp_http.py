@@ -637,3 +637,101 @@ def test_mcp_trusts_named_proxies(migrated, monkeypatch):
 
     assert captured["proxy_headers"] is True
     assert captured["forwarded_allow_ips"] == ["172.17.0.1"]
+
+
+@pytest.fixture
+async def mcp_behind_proxy(database_file, monkeypatch):
+    """Фабрика серверов MCP с заданным SPOOL_MCP_ALLOWED_HOSTS.
+
+    Отдельно от фикстуры `mcp_url`: настройку надо задать ДО сборки
+    приложения - список разрешённых имён уезжает в транспорт при его создании,
+    и менять её у поднятого сервера бессмысленно.
+    """
+    await migrate()
+    monkeypatch.setattr(settings, "api_token", TOKEN)
+    started = []
+
+    async def start(allowed_hosts: str) -> str:
+        monkeypatch.setattr(settings, "mcp_allowed_hosts", allowed_hosts)
+        port = free_port()
+        config = uvicorn.Config(
+            build_http_app("/mcp"), host="127.0.0.1", port=port, log_level="warning"
+        )
+        srv = uvicorn.Server(config)
+        task = asyncio.create_task(srv.serve())
+        while not srv.started:
+            await asyncio.sleep(0.02)
+        started.append((srv, task))
+        return f"http://127.0.0.1:{port}/mcp"
+
+    try:
+        yield start
+    finally:
+        for srv, task in started:
+            srv.should_exit = True
+            await task
+
+
+async def open_session(url: str, headers: dict[str, str]):
+    """Полная сессия MCP до списка инструментов - настоящим клиентом."""
+    async with create_mcp_http_client(headers=headers) as http_client:
+        async with streamable_http_client(url, http_client=http_client) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                return {tool.name for tool in (await session.list_tools()).tools}
+
+
+async def test_foreign_host_is_rejected_without_the_setting(mcp_behind_proxy):
+    """Пустая настройка - поведение прежнее: чужое имя в Host не проходит.
+
+    Это и есть симптом #45: nginx с `proxy_set_header Host $host` передаёт
+    внешнее имя, транспорт streamable-http видит не петлю и отвечает 421
+    «Invalid Host header» - причём до проверки токена дела уже не доходит.
+    Настройка по умолчанию ничего не ослабляет, и эта проверка сторожит
+    именно это.
+    """
+    url = await mcp_behind_proxy("")
+    response = await post_raw(url, {"X-Spool-Token": TOKEN, "Host": "mcp.abassistant.vpn"})
+    assert response.status_code == 421
+    assert "Invalid Host header" in response.text
+
+
+async def test_named_host_is_accepted(mcp_behind_proxy):
+    """С названным именем запрос с этим Host проходит целиком.
+
+    Проверяется не код ответа на сыром POST, а живая сессия: имя должно
+    доводить клиента до списка инструментов, иначе «проходит» ничего не стоит.
+    """
+    url = await mcp_behind_proxy("mcp.abassistant.vpn")
+    tools = await open_session(url, {"X-Spool-Token": TOKEN, "Host": "mcp.abassistant.vpn"})
+    assert {"list_chats", "get_messages"} <= tools
+
+
+async def test_foreign_host_is_still_rejected_with_the_setting(mcp_behind_proxy):
+    """Названное имя разрешает только себя, а не кого угодно.
+
+    Если бы настройка выключала проверку целиком, защиты от DNS-rebinding не
+    осталось бы вовсе - это была бы дыра, а не настройка.
+    """
+    url = await mcp_behind_proxy("mcp.abassistant.vpn")
+    response = await post_raw(url, {"X-Spool-Token": TOKEN, "Host": "evil.example"})
+    assert response.status_code == 421
+    assert "Invalid Host header" in response.text
+
+
+async def test_loopback_keeps_working_with_the_setting(mcp_behind_proxy):
+    """Внешнее имя добавляется к петле, а не заменяет её.
+
+    Иначе включение настройки тихо отрезало бы доступ с самой машины - ровно
+    тот же невнятный 421, только с другой стороны.
+    """
+    url = await mcp_behind_proxy("mcp.abassistant.vpn")
+    tools = await open_session(url, {"X-Spool-Token": TOKEN})
+    assert "list_chats" in tools
+
+
+async def test_several_names_are_separated_by_commas(mcp_behind_proxy):
+    """Список - через запятую, пробелы вокруг имён не считаются частью имени."""
+    url = await mcp_behind_proxy(" mcp.abassistant.vpn , spool.example ")
+    tools = await open_session(url, {"X-Spool-Token": TOKEN, "Host": "spool.example"})
+    assert "list_chats" in tools
