@@ -48,6 +48,16 @@ class Settings(BaseSettings):
     mcp_port: int = 8081
     mcp_path: str = "/mcp"
 
+    # Какие значения заголовка Host принимает сетевой MCP. Транспорт
+    # streamable-http защищается от DNS-rebinding и по умолчанию верит только
+    # петле (127.0.0.1, localhost, [::1]) - за обратным прокси, который
+    # передаёт внешнее имя, запрос отклоняется с «Invalid Host header» ещё до
+    # авторизации. Здесь перечисляются имена, под которыми сервис доступен
+    # снаружи (`mcp.example:*` принимает это имя с любым портом). Пусто -
+    # поведение без изменений: защита остаётся включённой, и ослабить её
+    # молчанием нельзя. Петля разрешена всегда, а не вместо перечисленного.
+    mcp_allowed_hosts: str = ""
+
     poll_timeout: int = 30
 
     # Выкачка вложений. file_id в архиве не вечен, поэтому файлы складываются
@@ -76,6 +86,15 @@ class Settings(BaseSettings):
         остаётся адресом соединения.
         """
         return [item.strip() for item in self.trusted_proxies.split(",") if item.strip()]
+
+    @property
+    def mcp_allowed_host_names(self) -> list[str]:
+        """SPOOL_MCP_ALLOWED_HOSTS как список имён.
+
+        Пустой список означает «ничего не добавлять к умолчанию транспорта»:
+        build_http_app в этом случае не передаёт transport_security вовсе.
+        """
+        return [item.strip() for item in self.mcp_allowed_hosts.split(",") if item.strip()]
 
     @property
     def media_root(self) -> Path:

@@ -17,6 +17,7 @@ from datetime import datetime
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import MCPError
 from mcp_types import INVALID_REQUEST
 
@@ -327,13 +328,43 @@ async def _send_unauthorized(send) -> None:
     await send({"type": "http.response.body", "body": body})
 
 
+#: Что транспорт streamable-http принимает в Host и Origin, когда ему не задали
+#: своих настроек, - петля во всех написаниях (см. streamable_http_app в
+#: mcp.server.lowlevel.server). Повторено здесь, потому что передать «дефолт
+#: плюс моё имя» транспорту нечем: он берёт либо свои умолчания, либо целиком
+#: наш список. Петлю из него не убираем - по ней ходят с самой машины.
+LOOPBACK_ALLOWED_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+LOOPBACK_ALLOWED_ORIGINS = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+
+
+def _transport_security() -> TransportSecuritySettings | None:
+    """Настройки защиты от DNS-rebinding для streamable-http.
+
+    None означает «оставить транспорту его умолчания» - ровно то, что было до
+    появления SPOOL_MCP_ALLOWED_HOSTS. Непустая настройка только расширяет
+    список разрешённых имён: сама защита остаётся включённой, и выключить её
+    настройкой нельзя - чужой Host по-прежнему получает 421.
+    """
+    names = settings.mcp_allowed_host_names
+    if not names:
+        return None
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=LOOPBACK_ALLOWED_HOSTS + names,
+        allowed_origins=LOOPBACK_ALLOWED_ORIGINS,
+    )
+
+
 def build_http_app(path: str | None = None):
     """Starlette-приложение MCP с проверкой токена поверх.
 
     Своё приложение, а не server.run(transport="streamable-http"): туда своё
     middleware не вставить, а без проверки токена сетевой вход поднимать нельзя.
     """
-    app = server.streamable_http_app(streamable_http_path=path or settings.mcp_path)
+    app = server.streamable_http_app(
+        streamable_http_path=path or settings.mcp_path,
+        transport_security=_transport_security(),
+    )
     app.add_middleware(TokenAuthMiddleware)
     return app
 
