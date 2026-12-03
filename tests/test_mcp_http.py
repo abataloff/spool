@@ -735,3 +735,83 @@ async def test_several_names_are_separated_by_commas(mcp_behind_proxy):
     url = await mcp_behind_proxy(" mcp.abassistant.vpn , spool.example ")
     tools = await open_session(url, {"X-Spool-Token": TOKEN, "Host": "spool.example"})
     assert "list_chats" in tools
+
+
+async def test_named_host_is_accepted_in_origin_too(mcp_behind_proxy):
+    """Названное имя разрешается и в Origin, а не только в Host.
+
+    Транспорт проверяет оба заголовка, а браузерный клиент (MCP Inspector за
+    тем же прокси) шлёт Origin со своим именем. Разрешив только Host, мы бы
+    чинили половину проверки: вторая отвечала бы 403 «Invalid Origin header» -
+    такой же невнятный отказ, ради которого настройка и заведена.
+    """
+    url = await mcp_behind_proxy("mcp.example")
+    tools = await open_session(
+        url,
+        {"X-Spool-Token": TOKEN, "Host": "mcp.example", "Origin": "https://mcp.example"},
+    )
+    assert "list_chats" in tools
+
+
+async def test_foreign_origin_is_still_rejected(mcp_behind_proxy):
+    """Разрешается именно названное имя, а не любой Origin.
+
+    Иначе защита от DNS-rebinding осталась бы только в Host: страница на чужом
+    домене, уговорившая браузер прислать наш Host, прошла бы дальше.
+    """
+    url = await mcp_behind_proxy("mcp.example")
+    response = await post_raw(
+        url,
+        {"X-Spool-Token": TOKEN, "Host": "mcp.example", "Origin": "https://evil.example"},
+    )
+    assert response.status_code == 403
+    assert "Invalid Origin header" in response.text
+
+
+async def test_token_is_checked_before_the_host(mcp_behind_proxy):
+    """С неверным токеном чужой Host даёт 401, а не 421.
+
+    Порядок middleware описан в README: проверка токена обёрнута снаружи
+    транспорта, поэтому 421 «Invalid Host header» означает, что токен уже
+    принят. Администратор, разбирающий отказ за прокси, идёт по этому тексту,
+    и если порядок поменяется молча - текст станет врать.
+    """
+    url = await mcp_behind_proxy("")
+    response = await post_raw(url, {"X-Spool-Token": "wrong-secret", "Host": "mcp.example"})
+    assert response.status_code == 401
+    assert "Invalid Host header" not in response.text
+
+
+async def test_names_are_separated_by_commas(mcp_behind_proxy):
+    """Разделитель - именно запятая, без пробелов вокруг неё тоже.
+
+    Вход со слипшимися именами ловит разбор по чему попало: при разборе по
+    пробелам список стал бы одной строкой «mcp.first,spool.example», и ни одно
+    имя не совпало бы с заголовком Host.
+    """
+    url = await mcp_behind_proxy("mcp.first,spool.example")
+    tools = await open_session(url, {"X-Spool-Token": TOKEN, "Host": "mcp.first"})
+    assert "list_chats" in tools
+
+
+async def test_name_in_upper_case_is_accepted(mcp_behind_proxy):
+    """Регистр в настройке не важен: транспорт сравнивает Host точно.
+
+    Браузер шлёт имя так, как набран адрес, то есть в нижнем регистре, - и
+    «MCP.Example» в настройке не совпало бы ни с чем, молча не работая.
+    """
+    url = await mcp_behind_proxy("MCP.Example")
+    tools = await open_session(url, {"X-Spool-Token": TOKEN, "Host": "mcp.example"})
+    assert "list_chats" in tools
+
+
+async def test_name_copied_with_scheme_is_accepted(mcp_behind_proxy):
+    """Имя со схемой (копия из конфига прокси) тоже работает.
+
+    `https://mcp.example/mcp` - обычная ошибка переноса из nginx; в Host такое
+    значение не приходит никогда, поэтому без приведения к голому имени
+    настройка выглядела бы заполненной и не действовала.
+    """
+    url = await mcp_behind_proxy("https://spool.example/mcp")
+    tools = await open_session(url, {"X-Spool-Token": TOKEN, "Host": "spool.example"})
+    assert "list_chats" in tools

@@ -344,14 +344,23 @@ def _transport_security() -> TransportSecuritySettings | None:
     появления SPOOL_MCP_ALLOWED_HOSTS. Непустая настройка только расширяет
     список разрешённых имён: сама защита остаётся включённой, и выключить её
     настройкой нельзя - чужой Host по-прежнему получает 421.
+
+    Названное имя разрешается и в Origin: транспорт проверяет оба заголовка, и
+    браузерный клиент (тот же MCP Inspector за этим прокси) шлёт Origin со
+    своим именем. Разрешив только Host, мы бы чинили половину проверки, а
+    вторая отвечала бы 403 «Invalid Origin header» - такой же невнятный отказ,
+    ради устранения которого настройка и заведена.
     """
     names = settings.mcp_allowed_host_names
     if not names:
         return None
+    origins = list(LOOPBACK_ALLOWED_ORIGINS)
+    for name in names:
+        origins += [f"http://{name}", f"https://{name}"]
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=LOOPBACK_ALLOWED_HOSTS + names,
-        allowed_origins=LOOPBACK_ALLOWED_ORIGINS,
+        allowed_origins=origins,
     )
 
 
