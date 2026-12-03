@@ -51,8 +51,8 @@ class Settings(BaseSettings):
     # Какие значения заголовка Host принимает сетевой MCP. Транспорт
     # streamable-http защищается от DNS-rebinding и по умолчанию верит только
     # петле (127.0.0.1, localhost, [::1]) - за обратным прокси, который
-    # передаёт внешнее имя, запрос отклоняется с «Invalid Host header» ещё до
-    # авторизации. Здесь перечисляются имена, под которыми сервис доступен
+    # передаёт внешнее имя, запрос с принятым токеном отклоняется с «Invalid
+    # Host header». Здесь перечисляются имена, под которыми сервис доступен
     # снаружи (`mcp.example:*` принимает это имя с любым портом). Пусто -
     # поведение без изменений: защита остаётся включённой, и ослабить её
     # молчанием нельзя. Петля разрешена всегда, а не вместо перечисленного.
@@ -93,8 +93,21 @@ class Settings(BaseSettings):
 
         Пустой список означает «ничего не добавлять к умолчанию транспорта»:
         build_http_app в этом случае не передаёт transport_security вовсе.
+
+        Имя приводится к тому виду, в каком приходит заголовок Host: нижний
+        регистр, без схемы и пути. Транспорт сравнивает Host точно (см.
+        _validate_host в mcp/server/transport_security.py), поэтому
+        `MCP.Example` или скопированное из конфига прокси
+        `https://mcp.example/` иначе не совпали бы ни с одним запросом, и
+        настройка молча не работала бы.
         """
-        return [item.strip() for item in self.mcp_allowed_hosts.split(",") if item.strip()]
+        names: list[str] = []
+        for item in self.mcp_allowed_hosts.split(","):
+            name = item.strip().lower()
+            name = name.removeprefix("https://").removeprefix("http://").split("/", 1)[0]
+            if name:
+                names.append(name)
+        return names
 
     @property
     def media_root(self) -> Path:
