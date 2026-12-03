@@ -7,7 +7,7 @@ import aiosqlite
 
 from spool.config import settings
 from spool.db import dump_json, load_json, now_db_time, row_to_dict, to_db_time
-from spool.models import NormalizedMessage, NormalizedUpdate
+from spool.models import NormalizedMessage, NormalizedReaction, NormalizedUpdate
 
 #: Режимы разметки, которые понимает Bot API. Markdown - устаревший, оставлен
 #: только ради совместимости; для нового текста стоит брать MarkdownV2 или HTML.
@@ -360,6 +360,167 @@ async def store_message(
     return message_id
 
 
+async def store_reaction(
+    conn: aiosqlite.Connection, source: str, reaction: NormalizedReaction
+) -> None:
+    """Сохраняет раскладку реакций по одному сообщению.
+
+    Апдейт реакций приносит снимок текущего состояния, а не дельту, поэтому
+    строка перезаписывается целиком: снятая читателем реакция исчезает сама,
+    а повторная доставка того же состояния ничего не удваивает.
+
+    Условие на reaction_date - защита от апдейта, приехавшего не по порядку.
+    Telegram группирует апдейты реакций и доставляет с задержкой до нескольких
+    минут, а коллектор после рестарта добирает неподтверждённое, - без этого
+    условия снимок с более старым date лёг бы поверх свежего и молча откатил
+    бы счётчики назад. Сравнение нестрогое (>=): date идёт с точностью до
+    секунды, два разных снимка внутри одной секунды по нему не упорядочить, и
+    из двух одинаково датированных разумнее оставить пришедший позже -
+    дубль того же апдейта сюда не доходит, его отсекает store_update.
+
+    Чата и сообщения в архиве может не быть вовсе: пост опубликован до
+    появления spool или апдейт с сообщением потерян. Это рабочий случай, а не
+    ошибка, - поэтому реакция хранится по паре (external_chat_id,
+    external_message_id) и ни на что не ссылается.
+    """
+    params = {
+        "source": source,
+        "chat": reaction.chat.external_chat_id,
+        "message": reaction.external_message_id,
+        "reactions": dump_json(reaction.reactions) or "[]",
+        "date": to_db_time(reaction.date),
+        "now": now_db_time(),
+    }
+    if reaction.actor_key is None:
+        params["total"] = sum(item.get("total_count", 0) for item in reaction.reactions)
+        await conn.execute(
+            """
+            INSERT INTO message_reaction_counts (
+                source, external_chat_id, external_message_id,
+                reactions, total_count, reaction_date, updated_at
+            )
+            VALUES (:source, :chat, :message, :reactions, :total, :date, :now)
+            ON CONFLICT (source, external_chat_id, external_message_id) DO UPDATE
+                SET reactions = excluded.reactions,
+                    total_count = excluded.total_count,
+                    reaction_date = excluded.reaction_date,
+                    updated_at = excluded.updated_at
+                WHERE excluded.reaction_date >= message_reaction_counts.reaction_date
+            """,
+            params,
+        )
+        return
+
+    params["actor"] = reaction.actor_key
+    await conn.execute(
+        """
+        INSERT INTO message_reaction_actors (
+            source, external_chat_id, external_message_id,
+            actor_key, reactions, reaction_date, updated_at
+        )
+        VALUES (:source, :chat, :message, :actor, :reactions, :date, :now)
+        ON CONFLICT (source, external_chat_id, external_message_id, actor_key) DO UPDATE
+            SET reactions = excluded.reactions,
+                reaction_date = excluded.reaction_date,
+                updated_at = excluded.updated_at
+            WHERE excluded.reaction_date >= message_reaction_actors.reaction_date
+        """,
+        params,
+    )
+
+
+def _reaction_group_key(reaction: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    """Чем один эмодзи отличается от другого при подсчёте поимённых реакций.
+
+    Ключ собирается из всех полей ReactionType, а не из известных заранее:
+    кроме emoji и custom_emoji_id бывает paid, и новый тип не должен слиться с
+    соседним в одну строку раскладки. Значения приводятся к строке, чтобы ключ
+    оставался хешируемым, даже если однажды приедет вложенный объект.
+    """
+    return tuple(sorted((key, str(value)) for key, value in reaction.items()))
+
+
+def _counts_from_actors(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Поимённые реакции -> агрегат вида «эмодзи: сколько человек».
+
+    Нужен для групп: там Telegram присылает только «кто что поставил», готовых
+    счётчиков нет. Считается на чтении, а не поддерживается отдельной строкой:
+    агрегат, который пересчитывается из состояния, не умеет разъезжаться с ним.
+    """
+    totals: dict[tuple[tuple[str, str], ...], dict[str, Any]] = {}
+    for row in rows:
+        for reaction in load_json(row["reactions"]) or []:
+            if not isinstance(reaction, dict):
+                continue
+            entry = totals.setdefault(
+                _reaction_group_key(reaction), {**reaction, "total_count": 0}
+            )
+            entry["total_count"] += 1
+    # Популярные сверху, как в снимке Telegram; ключ в сортировке - чтобы
+    # одинаковые счётчики давали стабильный порядок от запроса к запросу.
+    return sorted(
+        totals.values(),
+        key=lambda item: (-item["total_count"], _reaction_group_key(item)),
+    )
+
+
+async def get_reactions(
+    conn: aiosqlite.Connection, external_chat_id: str, external_message_id: int
+) -> dict[str, Any]:
+    """Текущая раскладка реакций по сообщению.
+
+    Адресация внешняя - та же пара, которой потребитель знает пост: id чата и
+    message_id Telegram. Сообщения в архиве может не быть, и это не повод
+    отказывать: у поста без реакций раскладка просто пустая.
+
+    Источник - снимок счётчиков (каналы). Если его нет, раскладка считается из
+    поимённых реакций (группы): так один и тот же ответ получается и там, и
+    там. Снимок приоритетнее: в нём учтены реакции, которых в поимённых нет
+    (анонимные и от аккаунтов, чьи апдейты боту не приходят).
+
+    updated_at - время апдейта по Telegram, а не момент записи: по нему
+    потребитель понимает, насколько свежа раскладка. У пустой - None.
+    """
+    async with conn.execute(
+        """
+        SELECT reactions, total_count, reaction_date
+        FROM message_reaction_counts
+        WHERE external_chat_id = :chat AND external_message_id = :message
+        ORDER BY reaction_date DESC
+        LIMIT 1
+        """,
+        {"chat": external_chat_id, "message": external_message_id},
+    ) as cursor:
+        snapshot = await cursor.fetchone()
+
+    if snapshot is not None:
+        reactions = load_json(snapshot["reactions"]) or []
+        total_count = snapshot["total_count"]
+        updated_at = snapshot["reaction_date"]
+    else:
+        async with conn.execute(
+            """
+            SELECT reactions, reaction_date
+            FROM message_reaction_actors
+            WHERE external_chat_id = :chat AND external_message_id = :message
+            """,
+            {"chat": external_chat_id, "message": external_message_id},
+        ) as cursor:
+            rows = [row_to_dict(row) for row in await cursor.fetchall()]
+        reactions = _counts_from_actors(rows)
+        total_count = sum(item["total_count"] for item in reactions)
+        # Свежесть раскладки определяет самый поздний из учтённых апдейтов.
+        updated_at = max((row["reaction_date"] for row in rows), default=None)
+
+    return {
+        "external_chat_id": external_chat_id,
+        "external_message_id": external_message_id,
+        "reactions": reactions,
+        "total_count": total_count,
+        "updated_at": updated_at,
+    }
+
+
 async def store_update(
     conn: aiosqlite.Connection, account_id: int, source: str, update: NormalizedUpdate
 ) -> bool:
@@ -383,6 +544,11 @@ async def store_update(
 
     for msg in update.messages:
         await store_message(conn, account_id, source, msg, row["id"])
+    # Реакции - в той же транзакции и после проверки на дубль: повторно
+    # доставленный апдейт не имеет права ни дописать раскладку, ни переписать
+    # её тем, что уже учтено.
+    for reaction in update.reactions:
+        await store_reaction(conn, source, reaction)
     return True
 
 

@@ -3,13 +3,30 @@
 from datetime import UTC, datetime
 from typing import Any
 
-from spool.models import NormalizedChat, NormalizedMessage, NormalizedPerson, NormalizedUpdate
+from spool.models import (
+    NormalizedChat,
+    NormalizedMessage,
+    NormalizedPerson,
+    NormalizedReaction,
+    NormalizedUpdate,
+)
 
 # Апдейты с сообщениями, которые попадают в архив.
 MESSAGE_UPDATE_KEYS = ("message", "edited_message", "channel_post", "edited_channel_post")
 
+# Апдейты с реакциями. message_reaction приходит там, где реакции не анонимны
+# (группы, супергруппы) и называет автора; message_reaction_count - там, где
+# анонимны (каналы), и приносит только счётчики.
+REACTION_COUNT_KEY = "message_reaction_count"
+REACTION_ACTOR_KEY = "message_reaction"
+REACTION_UPDATE_KEYS = (REACTION_ACTOR_KEY, REACTION_COUNT_KEY)
+
 # Явный список: без него Telegram не присылает часть типов, а завтрашние
 # новые типы не начнут молча наполнять архив мусором.
+#
+# Оба типа реакций приходится называть поимённо: в набор по умолчанию они не
+# входят никогда, даже когда allowed_updates не передан вовсе. Бот при этом
+# обязан быть администратором чата.
 ALLOWED_UPDATES = [
     "message",
     "edited_message",
@@ -17,6 +34,8 @@ ALLOWED_UPDATES = [
     "edited_channel_post",
     "my_chat_member",
     "chat_member",
+    REACTION_ACTOR_KEY,
+    REACTION_COUNT_KEY,
 ]
 
 # Ключи объекта message, по наличию которых определяем тип вложения.
@@ -145,13 +164,99 @@ def normalize_message(
     )
 
 
+def _reaction_type(reaction: Any) -> dict[str, Any] | None:
+    """ReactionType -> то, что ляжет в хранилище.
+
+    Поля не перечисляем по именам: кроме emoji и custom_emoji_id у Telegram уже
+    есть paid, а завтра появится ещё что-нибудь - отбор по известным ключам
+    превратил бы новый тип в пустышку без признаков. Отбрасываем только то, у
+    чего нет самого type: по нему раскладка группируется, и строка без него
+    неотличима от любой другой.
+    """
+    if not isinstance(reaction, dict) or not reaction.get("type"):
+        return None
+    return dict(reaction)
+
+
+def _reaction_counts(reactions: Any) -> list[dict[str, Any]]:
+    """[ReactionCount] -> плоский список {type, emoji|custom_emoji_id, total_count}.
+
+    Порядок Telegram сохраняем как есть: он осмысленный (от популярных к
+    редким), а пересортировка своими правилами только испортила бы выдачу.
+    """
+    result = []
+    for item in reactions or []:
+        if not isinstance(item, dict):
+            continue
+        reaction = _reaction_type(item.get("type"))
+        if reaction is None:
+            continue
+        # total_count приходит всегда; значение по умолчанию - на случай
+        # битого апдейта, чтобы раскладка не упала целиком из-за одной строки.
+        result.append({**reaction, "total_count": item.get("total_count", 0)})
+    return result
+
+
+def _actor_key(payload: dict[str, Any]) -> str:
+    """Кто поставил реакцию: "user:<id>" либо "chat:<id>" (от имени канала).
+
+    Оба поля у Bot API необязательные. Когда нет ни одного, автора не
+    определить - кладём всех таких в одну строку "unknown": это честнее, чем
+    заводить на каждый такой апдейт новую запись и получить раскладку, которая
+    только растёт.
+    """
+    user = payload.get("user")
+    if isinstance(user, dict) and user.get("id") is not None:
+        return f"user:{user['id']}"
+    actor_chat = payload.get("actor_chat")
+    if isinstance(actor_chat, dict) and actor_chat.get("id") is not None:
+        return f"chat:{actor_chat['id']}"
+    return "unknown"
+
+
+def normalize_reaction(payload: dict[str, Any], *, counted: bool) -> NormalizedReaction:
+    """MessageReactionUpdated / MessageReactionCountUpdated -> NormalizedReaction.
+
+    counted=True - анонимный снимок счётчиков из message_reaction_count.
+    """
+    return NormalizedReaction(
+        chat=_chat(payload["chat"]),
+        external_message_id=payload["message_id"],
+        # date обязателен у обоих типов, но на нём держится защита от апдейта,
+        # приехавшего не по порядку: без подстраховки отсутствующее поле
+        # уронило бы весь апдейт целиком.
+        date=_ts(payload.get("date")) or datetime.now(UTC),
+        reactions=(
+            _reaction_counts(payload.get("reactions"))
+            if counted
+            else [
+                reaction
+                for reaction in (
+                    _reaction_type(item) for item in payload.get("new_reaction") or []
+                )
+                if reaction is not None
+            ]
+        ),
+        # old_reaction сознательно не храним: new_reaction - это и есть полное
+        # текущее состояние читателя, а прошлое его состояние у нас уже лежит
+        # своей строкой.
+        actor_key=None if counted else _actor_key(payload),
+    )
+
+
 def normalize_update(update: dict[str, Any]) -> NormalizedUpdate:
     messages = []
     for key in MESSAGE_UPDATE_KEYS:
         if key in update:
             messages.append(normalize_message(update[key], edited=key.startswith("edited_")))
+    reactions = [
+        normalize_reaction(update[key], counted=key == REACTION_COUNT_KEY)
+        for key in REACTION_UPDATE_KEYS
+        if key in update
+    ]
     return NormalizedUpdate(
         external_update_id=update["update_id"],
         payload=update,
         messages=messages,
+        reactions=reactions,
     )

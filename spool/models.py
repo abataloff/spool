@@ -41,6 +41,29 @@ class NormalizedMessage:
 
 
 @dataclass
+class NormalizedReaction:
+    """Реакции на одном сообщении в момент времени date.
+
+    Сообщения в архиве может и не быть (пост старше spool, апдейт потерян),
+    поэтому адресуется реакция парой «чат + внешний id сообщения», а не
+    ссылкой на запись.
+
+    Две формы в одной структуре, различаются по actor_key:
+
+    - actor_key is None - анонимный снимок счётчиков (каналы). В reactions
+      лежат объекты с total_count, и это ПОЛНОЕ текущее состояние сообщения.
+    - actor_key задан - реакции одного читателя (группы). В reactions лежит
+      его текущий набор без счётчиков; пустой список означает, что реакцию сняли.
+    """
+
+    chat: NormalizedChat
+    external_message_id: int
+    date: datetime
+    reactions: list[dict[str, Any]] = field(default_factory=list)
+    actor_key: str | None = None
+
+
+@dataclass
 class NormalizedUpdate:
     """Один апдейт источника: сырой payload плюс то, что из него удалось извлечь.
 
@@ -51,3 +74,4 @@ class NormalizedUpdate:
     external_update_id: int
     payload: dict[str, Any]
     messages: list[NormalizedMessage] = field(default_factory=list)
+    reactions: list[NormalizedReaction] = field(default_factory=list)

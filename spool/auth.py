@@ -107,6 +107,7 @@ REST_SCOPES: dict[tuple[str, str], str] = {
     ("GET", "/chats/{chat_id}/messages"): SCOPE_READ,
     ("GET", "/search"): SCOPE_READ,
     ("GET", "/media/{media_id}"): SCOPE_READ,
+    ("GET", "/reactions/{external_chat_id}/{external_message_id}"): SCOPE_READ,
     ("POST", "/cursors"): SCOPE_READ,
     ("POST", "/messages"): SCOPE_WRITE,
 }

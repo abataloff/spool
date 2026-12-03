@@ -217,6 +217,22 @@ async def search(
         return await repository.search_messages(conn, q, chat_id, since, limit)
 
 
+@protected.get("/reactions/{external_chat_id}/{external_message_id}")
+async def reactions(external_chat_id: str, external_message_id: int) -> dict:
+    """Раскладка реакций по посту: какие эмодзи и сколько их сейчас.
+
+    Адресация внешняя - id чата и message_id Telegram, то есть ровно то, чем
+    пост знает внешний потребитель. Внутренний chat_id тут не годится: реакция
+    приходит и на сообщение, которого в архиве нет, а значит нет и чата.
+
+    Пост без реакций - это пустая раскладка и 200, а не 404: «реакций пока
+    нет» для рейтинга такой же ответ, как и любой другой, и отличать его от
+    опечатки в id сервису всё равно нечем.
+    """
+    async with connect() as conn:
+        return await repository.get_reactions(conn, external_chat_id, external_message_id)
+
+
 @protected.post("/messages")
 async def send(request: SendRequest) -> dict:
     """Кладёт сообщение в outbox. Фактическую отправку делает outbox-воркер."""
