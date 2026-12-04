@@ -178,6 +178,21 @@ def _reaction_type(reaction: Any) -> dict[str, Any] | None:
     return dict(reaction)
 
 
+def _total_count(value: Any) -> int:
+    """Счётчик реакции числом - чего бы ни прислали.
+
+    По Bot API total_count обязателен и целый, так что сюда приходит число.
+    Подстраховка не косметическая: это значение потом суммируется при записи,
+    и None вместо числа роняет сложение TypeError прямо внутри транзакции
+    апдейта. Транзакция откатывается, курсор не двигается, тот же апдейт
+    приезжает снова - и коллектор встаёт навсегда, а не теряет одну строку
+    раскладки. Цена одной битой строки не должна быть такой.
+
+    bool отсекается отдельно: он подкласс int, и True молча стал бы единицей.
+    """
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
 def _reaction_counts(reactions: Any) -> list[dict[str, Any]]:
     """[ReactionCount] -> плоский список {type, emoji|custom_emoji_id, total_count}.
 
@@ -191,9 +206,7 @@ def _reaction_counts(reactions: Any) -> list[dict[str, Any]]:
         reaction = _reaction_type(item.get("type"))
         if reaction is None:
             continue
-        # total_count приходит всегда; значение по умолчанию - на случай
-        # битого апдейта, чтобы раскладка не упала целиком из-за одной строки.
-        result.append({**reaction, "total_count": item.get("total_count", 0)})
+        result.append({**reaction, "total_count": _total_count(item.get("total_count"))})
     return result
 
 
