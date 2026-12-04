@@ -129,7 +129,8 @@ content): индекс не дублирует текст, а ссылается
 ## Реакции
 
 Бот собирает реакции на сообщениях и постах каналов, где он администратор, и
-отдаёт текущую раскладку через `GET /reactions/{external_chat_id}/{external_message_id}`:
+отдаёт текущую раскладку через `GET /reactions/{external_chat_id}/{external_message_id}`
+и одноимённый MCP-инструмент `get_reactions`:
 
 ```json
 {"external_chat_id": "-1001234567890", "external_message_id": 55,
@@ -306,7 +307,7 @@ claude mcp add --transport http spool http://spool.example:8081/mcp \
 в открытом HTTP уходит по сети как есть.
 
 Инструменты: `list_chats`, `get_messages`, `search_messages`, `send_message`,
-`mark_read`, `get_media_path`. Работают под именем потребителя `claude` - у
+`mark_read`, `get_media_path`, `get_reactions`. Работают под именем потребителя `claude` - у
 него свой курсор непрочитанного, независимый от остальных.
 
 `get_messages` у сообщений с вложением отдаёт `media_status` и

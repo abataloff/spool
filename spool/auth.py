@@ -118,6 +118,7 @@ MCP_SCOPES: dict[str, str] = {
     "list_chats": SCOPE_READ,
     "get_messages": SCOPE_READ,
     "get_media_path": SCOPE_READ,
+    "get_reactions": SCOPE_READ,
     "search_messages": SCOPE_READ,
     "mark_read": SCOPE_READ,
     "send_message": SCOPE_WRITE,

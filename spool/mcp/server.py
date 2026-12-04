@@ -135,6 +135,25 @@ async def get_media_path(media_local_path: str) -> dict:
 
 
 @server.tool()
+async def get_reactions(external_chat_id: str, external_message_id: int) -> dict:
+    """Раскладка реакций по посту: какие эмодзи и сколько их сейчас.
+
+    Адресация внешняя - id чата и message_id Telegram (поля external_chat_id и
+    external_message_id из get_messages), а не внутренний chat_id: реакция
+    приходит и на сообщение, которого в архиве нет, и тогда внутреннего id у
+    него просто не существует. Пост без реакций - пустая раскладка, а не ошибка.
+
+    Поле source называет, чем раскладка измерена: snapshot - анонимные
+    счётчики канала, actors - сумма по поимённым реакциям группы, null -
+    реакций не было вовсе. Числа из разных source между собой не
+    сравниваются: это две несопоставимые половины, и у чата, менявшего
+    анонимность реакций, счётчик при смене source законно падает.
+    """
+    async with connect() as conn:
+        return await repository.get_reactions(conn, external_chat_id, external_message_id)
+
+
+@server.tool()
 async def search_messages(
     query: str, chat_id: int | None = None, since: str | None = None, limit: int = 50
 ) -> list[dict]:
