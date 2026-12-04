@@ -200,6 +200,7 @@ EXPECTED_MCP_SCOPES = {
     "list_chats": "read",
     "get_messages": "read",
     "get_media_path": "read",
+    "get_reactions": "read",
     "search_messages": "read",
     "mark_read": "read",
     "send_message": "write",
@@ -228,6 +229,9 @@ def tool_arguments(name: str, chat_id: int) -> dict:
         "list_chats": {"unread_only": False},
         "get_messages": {"chat_id": chat_id},
         "get_media_path": {"media_local_path": "нет-такого/файла.jpg"},
+        # Пост без реакций - такой же успешный ответ, как и с ними, поэтому
+        # несуществующей пары хватает: проверяется область, а не данные.
+        "get_reactions": {"external_chat_id": "-100777", "external_message_id": 1},
         "search_messages": {"query": "привет"},
         "mark_read": {"chat_id": chat_id},
         "send_message": {"chat_id": chat_id, "text": "привет"},
