@@ -486,8 +486,20 @@ async def get_reactions(
     чей последний апдейт свежее; одинаково датированные решаются в пользу
     снимка - он полнее.
 
+    Предел этого выбора назван в поле source, и назван не из педантизма.
+    Чат, переключивший анонимность туда и обратно, оставляет в базе две
+    несопоставимые половины: снимок знает общее число, но не знает, кто
+    голосовал, а поимённые строки знают авторов, но пропустили всё, что
+    происходило в анонимном окне. После возврата к поимённым реакциям свежей
+    становится вторая половина, и счётчик честно падает с пятидесяти до трёх.
+    Свести их Telegram не даёт - он и сам этого не делает. Поэтому раскладка
+    не притворяется непрерывной, а называет, какой половиной измерена:
+    потребитель рейтинга видит смену source и понимает, что сравнивать число
+    с предыдущим нельзя.
+
     updated_at - время апдейта по Telegram, а не момент записи: по нему
-    потребитель понимает, насколько свежа раскладка. У пустой - None.
+    потребитель понимает, насколько свежа раскладка. У пустой - None,
+    и source у неё тоже None: измерять было нечего.
     """
     async with conn.execute(
         """
@@ -520,10 +532,12 @@ async def get_reactions(
         reactions = load_json(snapshot["reactions"]) or []
         total_count = snapshot["total_count"]
         updated_at = snapshot["reaction_date"]
+        source_kind = "snapshot"
     else:
         reactions = _counts_from_actors(rows)
         total_count = sum(item["total_count"] for item in reactions)
         updated_at = actors_date
+        source_kind = "actors" if rows else None
 
     return {
         "external_chat_id": external_chat_id,
@@ -531,6 +545,10 @@ async def get_reactions(
         "reactions": reactions,
         "total_count": total_count,
         "updated_at": updated_at,
+        # snapshot - анонимные счётчики канала, actors - сумма по поимённым
+        # реакциям группы, None - реакций не было вовсе. Числа из разных
+        # source между собой не сравниваются, см. docstring.
+        "source": source_kind,
     }
 
 

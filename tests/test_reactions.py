@@ -460,6 +460,7 @@ async def test_post_without_reactions_gives_an_empty_layout(conn, account_id):
         "reactions": [],
         "total_count": 0,
         "updated_at": None,
+        "source": None,
     }
 
 
@@ -671,6 +672,7 @@ def test_rest_returns_the_layout_of_a_post(api_client):
         "reactions": [thumbs_up(12), heart(3)],
         "total_count": 15,
         "updated_at": "2026-01-01 12:00:00",
+        "source": "snapshot",
     }
 
 
@@ -683,3 +685,104 @@ def test_rest_answers_200_for_a_post_without_reactions(api_client):
     assert response.status_code == 200
     assert response.json()["reactions"] == []
     assert response.json()["total_count"] == 0
+
+
+def test_null_total_count_does_not_stall_the_collector():
+    """total_count: null превращается в ноль, а не роняет запись апдейта.
+
+    Отличие от соседнего теста про битые строки - в том, что ключ здесь на
+    месте, и `.get(..., 0)` его пропускает: значение становится None и живёт
+    до сложения в store_reaction. Сложение падает TypeError уже внутри
+    транзакции апдейта, транзакция откатывается, курсор не двигается - и
+    Telegram отдаёт тот же апдейт снова. Это не потеря одной строки раскладки,
+    а вставший навсегда коллектор: цена несоразмерна причине.
+
+    Bot API объявляет поле обязательным и целым, так что вход off-spec. Но
+    соседние защиты в этом же разборе стоят ровно на такой случай, а
+    последствие тут тяжелее, чем у них.
+    """
+    update = normalize_update(
+        {
+            "update_id": 16,
+            "message_reaction_count": {
+                "chat": {"id": -1001234567890, "type": "channel"},
+                "message_id": 56,
+                "date": 1767268800,
+                "reactions": [
+                    {"type": {"type": "emoji", "emoji": "👍"}, "total_count": None},
+                    {"type": {"type": "emoji", "emoji": "❤"}, "total_count": "много"},
+                    {"type": {"type": "emoji", "emoji": "🔥"}, "total_count": True},
+                    {"type": {"type": "emoji", "emoji": "👀"}, "total_count": 2},
+                ],
+            },
+        }
+    )
+
+    # True - подкласс int, и без отдельной проверки он стал бы единицей:
+    # счётчик, взявшийся из флага, выглядит правдоподобнее, чем ноль, и
+    # потому опаснее.
+    assert update.reactions[0].reactions == [
+        {"type": "emoji", "emoji": "👍", "total_count": 0},
+        {"type": "emoji", "emoji": "❤", "total_count": 0},
+        {"type": "emoji", "emoji": "🔥", "total_count": 0},
+        {"type": "emoji", "emoji": "👀", "total_count": 2},
+    ]
+    # Главное - что такую раскладку можно сложить. Именно это сложение и
+    # роняло запись апдейта.
+    assert sum(item["total_count"] for item in update.reactions[0].reactions) == 2
+
+
+async def test_a_broken_counter_does_not_roll_back_the_whole_update(conn, account_id):
+    """Апдейт с битым счётчиком сохраняется, а не откатывается целиком.
+
+    Проверяется не разбор, а то, ради чего он подстрахован: запись доходит до
+    конца, апдейт лежит в raw_updates. Откат здесь означал бы неподвижный
+    курсор и повторную доставку того же апдейта по кругу.
+    """
+    update = normalize_update(
+        {
+            "update_id": 17,
+            "message_reaction_count": {
+                "chat": {"id": -1001234567890, "type": "channel"},
+                "message_id": 57,
+                "date": 1767268800,
+                "reactions": [{"type": {"type": "emoji", "emoji": "👍"}, "total_count": None}],
+            },
+        }
+    )
+
+    stored = await repository.store_update(conn, account_id, "telegram_bot", update)
+
+    assert stored is True
+    assert await scalar(conn, "SELECT count(*) FROM raw_updates") == 1
+    layout = await repository.get_reactions(conn, CHANNEL_ID, 57)
+    assert layout["total_count"] == 0
+
+
+async def test_layout_names_which_half_measured_it(conn, account_id):
+    """Раскладка называет источник: снимок канала или сумма по поимённым.
+
+    Это две разные линейки, и у сообщения, пережившего смену анонимности, в
+    базе лежат обе: снимок знает общее число, но не знает авторов, а поимённые
+    строки знают авторов, но пропустили анонимное окно. Свести их нечем -
+    Telegram и сам этого не делает. Поэтому выдача не притворяется
+    непрерывной: при смене линейки меняется source, и потребитель рейтинга
+    видит, что сравнивать число с предыдущим нельзя.
+    """
+    await store(conn, account_id, snapshot_update(1, reactions=[thumbs_up(3)]))
+    assert (await repository.get_reactions(conn, CHANNEL_ID, 55))["source"] == "snapshot"
+
+    await store(
+        conn,
+        account_id,
+        actor_update(2, actor_key="user:1", reactions=[{"type": "emoji", "emoji": "👍"}]),
+    )
+    group = await repository.get_reactions(conn, "-100777", 7)
+    assert group["source"] == "actors"
+    assert group["total_count"] == 1
+
+    # У сообщения без реакций мерить было нечего, и source это признаёт -
+    # пустая раскладка не выдаётся за измеренный ноль.
+    empty = await repository.get_reactions(conn, CHANNEL_ID, 999)
+    assert empty["source"] is None
+    assert empty["reactions"] == []
